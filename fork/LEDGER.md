@@ -1,5 +1,22 @@
 # Fork ledger
 
+## 2026-11-29 AEDT: coding-specific initial expert placement, NVFP4-DQ8
+
+No deployment. The saved production profile beat a coding-trained startup profile on first-turn decode, and cached follow-ups were effectively tied. Machine: Core Ultra 7 265K, DDR5-6000, RTX 5080 at 360 W, deployed Basalt `2fd7a96437`, 3,273 cached experts, 262,144 context with INT8 KV and 20,480 resident cells.
+
+The candidate blended rankings from four snapshots after eight coding tasks. From the same native engine and fixed placement capacity, `PROBE adapt` reset startup placement, routing/draft state and prompt reuse before each trial. Order A/B/B/A, default `1/96/0.85` adaptation in both arms. Each arm ran held-out Go/Python/TypeScript prompts at 15.8K/39.8K/91.3K, then a cached follow-up for each (only 46 new prompt tokens). All 24 scored requests hit the output cap, returned their case markers and read no expert weights from disk. Case markers are a liveness check, not a coding quality score.
+
+| Median | Saved profile | Coding profile |
+| --- | ---: | ---: |
+| First-turn decode tok/s | 136.8 | 123.3 |
+| First-turn VRAM lookup hit | 65.7% | 68.1% |
+| Cached follow-up decode tok/s | 145.9 | 145.6 |
+| Cached follow-up VRAM lookup hit | 68.0% | 69.4% |
+
+Equal-weight paired decode throughput change: −3.7% first turn, +1.2% follow-up. The coding profile lowered first-turn CPU expert time per window (19.3 to 15.2 ms median), but draft acceptance dropped (81.6% to 78.4% median). In the 15.8K Go case, the coding profile needed 143 instead of 101 verify windows for the same 384 emitted tokens and was ~10% slower on both repeats. The CPU pool moved roughly 80 GB/s in either arm. A higher lookup hit is not a shipping gate.
+
+Raw logs and replay: `~/bench/basalt-placement-20261129/`. The live service was restored with the production profile unchanged byte-for-byte; verified a completion through the gateway at :11000.
+
 ## 2026-11-28: upstream main (+150 commits: Gemma 4, ERNIE-5.5-Flash), NVFP4-DQ8 pack
 
 Merge `9c5a7c26` (`merge-main-trial` -> `upgrade-0.5.7`). Machine: Core Ultra 7 265K, 2x48 GB DDR5-6000, RTX 5080 (360 W), CUDA 13.0, driver 580.159.04.
