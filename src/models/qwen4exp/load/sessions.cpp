@@ -422,7 +422,7 @@ int sessions(Context& context) {
     if (!o.mtp.empty()) {
         if (o.spec < 2) o.mtp.clear();
         if (!o.mtp.empty()) mtp.set_prompt_len((int64_t) o.tokens.size());
-        if (o.batch > 0) mtp.set_stores(o.batch, slot_cap, kv_floor > 0);   // a draft K/V per batch slot, backed with the slot's cells
+        if (o.batch >= 2) mtp.set_stores(o.batch, slot_cap, kv_floor > 0);   // a draft K/V per batch slot, backed with the slot's cells
         // the draft layer is the canonical model's MTP head (all its experts) even when the target is pruned: the model's
         // widths with the drafter's own expert count; `static` because MtpDrafter keeps a reference
         static basalt::core::ModelGeometry draft_geometry;

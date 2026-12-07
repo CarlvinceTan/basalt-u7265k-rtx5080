@@ -178,7 +178,7 @@ int QfnEngine::init_verify() {
         return 1;
     }
     // each stage's verifier gets its stage's slot sessions (a K/V without batch kernels has none: the slots take turns)
-    turns = o.batch > 0 && !cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+    turns = o.batch == 1 || (o.batch > 0 && !cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident));
     if (o.batch > 0 && !turns) {
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             std::vector<basalt::core::SessionState*> ptrs;

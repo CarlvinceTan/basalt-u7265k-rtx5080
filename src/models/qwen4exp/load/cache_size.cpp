@@ -108,7 +108,10 @@ int cache_size(Context& context) {
         constexpr int64_t kWindowRowMib = 6;
         const bool batch_windows = o.serve && o.batch >= 2 && slot0_is_solo;
         const auto window_b = [&](int rows) -> int64_t {
-            return batch_windows ? ((int64_t) std::max(0, rows - basalt::kernels::kVerifySegMaxT) * kWindowRowMib) << 20 : 0;
+            if (!batch_windows) return 0;
+            const int extra = std::max(0, rows - basalt::kernels::kVerifySegMaxT);
+            const int64_t host_stage = extra > 0 ? (int64_t) (48 - 16) * (int64_t) max_cache_blob : 0;
+            return (((int64_t) extra * kWindowRowMib) << 20) + host_stage;
         };
         // the kernels that first run after the cache is sized (the prompt path's, the verify windows') load into the
         // reserve when modules load lazily.  A server loading every kernel up front still loads cuBLAS's GEMM kernels on

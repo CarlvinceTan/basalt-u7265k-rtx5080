@@ -18,11 +18,16 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
     std::string e;
     if (solo_bound_ != nullptr && solo_b_ == b) return true;
     if (!commit_settle(e) || !ver.wait_commit(e)) return false;
-    // the slot's own state under the solo windows: a view carrying it, slot 0's too (bound to the solo session itself, a slot-0
-    // window differs from the same window in a batch)
+    // When slot b IS the solo session (&ss), bind &ss directly to reuse the solo graphs already captured by
+    // ver.warm_graphs() at startup without allocating a duplicate 48 MiB graph set.
     if (solo_bound_ != nullptr) solo_leave(e);
-    make_view(rviews[(size_t) b], b);
-    basalt::core::SessionState* view = &rviews[(size_t) b];
+    basalt::core::SessionState* view = nullptr;
+    if (&slot_state(b) == &ss) {
+        view = &ss;
+    } else {
+        make_view(rviews[(size_t) b], b);
+        view = &rviews[(size_t) b];
+    }
     // each slot that runs alone keeps its own set of solo graphs, up to kSoloSets of them (a slot past that takes the least
     // recently used slot's set, pointed at it); a set takes device memory: with the elastic KV it comes out of the expert
     // cache, as a batch window's does
@@ -34,7 +39,9 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
         if (fresh) {
             size_t fb = 0, tb = 0;
             basalt::core::gpu_mem_info(&fb, &tb);
-            fresh = (kv_floor > 0 || (int64_t) fb >= ((int64_t) o.vram_reserve_mib << 20) + (int64_t) kSoloGraphBytes + (208ll << 20)) &&
+            // cache_size leaves post-load free VRAM at or below vram_reserve_mib; keep >=160 MiB headroom after the
+            // new graph set rather than requiring vram_reserve_mib + 256 MiB (which was always false when kv_floor==0).
+            fresh = (kv_floor > 0 || (int64_t) fb >= (int64_t) kSoloGraphBytes + (160ll << 20)) &&
                     graph_room(kSoloGraphBytes, e);
         }
         if ((!fresh && sets == 0) || !ver.warm_session(view, e, fresh)) {
