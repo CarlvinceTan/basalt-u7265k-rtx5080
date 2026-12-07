@@ -33,7 +33,10 @@ def service(script="x"):
     return Service(engine, tok, dialect.template(OFFICIAL), model_name="ink", dialect=dialect)
 
 
-def parse(text, chunk=None, tools=None):
+OFFERED = [{"name": n} for n in ("search", "get_weather", "f")]    # the tools the calls below name
+
+
+def parse(text, chunk=None, tools=OFFERED):
     p = Inkling2Parser(tools=tools)
     events = []
     if chunk is None:
@@ -112,6 +115,15 @@ class Controls(unittest.TestCase):
             list(svc.run(svc.tok.encode("x"), thinking, None, 16, {"_grammar": {"kind": "json_object"}}, threading.Event()))
             self.assertEqual(svc.engine.requests[-1][1]["_grammar"], want, thinking)
 
+    def test_thinking_off_without_a_grammar_sends_the_one_that_forbids_thinking(self):
+        for thinking, want in ((False, {"kind": "text", "calls": False, "think": False}), (True, None)):
+            svc = service(HEADER + TEXT + "Four." + END)
+            list(svc.run(svc.tok.encode("x"), thinking, None, 16, None, threading.Event()))
+            self.assertEqual((svc.engine.requests[-1][1] or {}).get("_grammar"), want, thinking)
+
+    def test_the_prompt_is_not_prefilled_when_thinking_is_off(self):
+        self.assertTrue(self.prompt(enable_thinking=False).endswith(self.tail))
+
     def test_off_is_the_lowest_effort(self):
         self.assertEqual(self.prompt(enable_thinking=False), EFFORT.format("0") + self.tail)
 
@@ -156,7 +168,7 @@ class Parse(unittest.TestCase):
 
     def test_a_cut_off_call_streams_valid_json(self):
         # what was streamed is closed: a value cut inside a string keeps its text, a dangling key, separator, literal or
-        # escape is dropped, nothing is invented (vLLM #53739)
+        # escape is dropped, nothing is invented
         head = HEADER + "f" + TOOL_JSON + '{"name":"f","args":'
         for cut, want in (('{"s": "hel', {"s": "hel"}), ('{"s": "hello", ', {"s": "hello"}), ('{"n": 42, ', {"n": 42}),
                           ('{"s": "a", "n": tr', {"s": "a"}), ('{"s": "a", "k', {"s": "a"}), ('{"s": "a", "k":', {"s": "a"}),
@@ -176,25 +188,156 @@ class Parse(unittest.TestCase):
             self.assertEqual(args.strip(), '{"a": [1, "x\\"y"], "b": {"c": true}}', chunk)
             self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [{"a": [1, 'x"y'], "b": {"c": True}}])
 
+    def test_without_tools_a_call_is_text(self):
+        # nothing offered (tool_choice "none" offers nothing): the call's block is text as written, cut off or whole,
+        # and no call event of any kind is sent
+        call = "get_weather" + TOOL_JSON + '{"name":"get_weather","args":{"city":"Paris"}}'
+        for reply, want in ((HEADER + THINK + "Look it up." + END + HEADER + call + END,
+                             [("reasoning", "Look it up."), ("content", call)]),
+                            (HEADER + TEXT + "On it." + END + HEADER + call + END, [("content", "On it." + call)]),
+                            (HEADER + call[len("get_weather"):] + END, [("content", call[len("get_weather"):])]),
+                            (call[len("get_weather"):], [("content", call[len("get_weather"):])]),
+                            (HEADER + call[:-12], [("content", call[:-12])])):
+            for tools in (None, []):
+                for chunk in (None, 1, 2, 3, 7, 13):
+                    events = parse(reply, chunk, tools)
+                    self.assertEqual(merged(events), want, (reply, chunk))
+                    self.assertFalse([e for e in events if e.kind in ("tool_start", "tool_args", "tool_call")], reply)
+
+    def test_disabled_native_call_preserves_its_payload_and_boundaries(self):
+        # Marker spellings in a JSON string are data until the native block closes.
+        call = "  f  " + TOOL_JSON + '{"name":"f","args":{"example":"' + HEADER + THINK + '"}}'
+        for tail in (END + HEADER + TEXT + "after" + END, "", END[:3]):
+            expected = call + ("after" if tail.startswith(END) else tail)
+            for chunk in (None, 1, 3, 13):
+                events = parse(HEADER + THINK + "before" + END + HEADER + call + tail, chunk, [])
+                self.assertEqual(merged(events), [("reasoning", "before"), ("content", expected)])
+
     def test_the_reply_ends_the_turn(self):
         svc = service(HEADER + TEXT + "done" + END)
         self.assertEqual(svc.dialect.stop_texts, (END_TURN,))
+
+    def test_zero_arg_and_spaced_args_streaming_emit_valid_tool_args(self):
+        for reply, want in (
+            (HEADER + "get_time" + TOOL_JSON + '{"name":"get_time"}' + END, {}),
+            (HEADER + "get_weather" + TOOL_JSON + '{"name":"get_weather","args" : {"city":"NYC"}}' + END,
+             {"city": "NYC"}),
+        ):
+            for chunk in (None, 1, 3, 7):
+                events = parse(reply, chunk)
+                args_text = "".join(e.text for e in events if e.kind == "tool_args")
+                self.assertEqual(json.loads(args_text), want, (reply, chunk, events))
+                calls = [e.call for e in events if e.kind == "tool_call"]
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0].arguments, want)
 
 
 class Tokens(unittest.TestCase):
     def test_the_markers(self):
         d = Inkling2()
         self.assertEqual(d.reasoning_close, END)
+        self.assertEqual(d.answer_lead, HEADER)
+        self.assertEqual(d.reasoning_ban, THINK)
         self.assertEqual((d.image_start, d.image_pad), (IMAGE, IMAGE_PAD))
         self.assertTrue(d.in_engine_vision)
         self.assertEqual(d.forced_opening("f"), HEADER + "f" + TOOL_JSON + '{"name":"f","args":')
         self.assertEqual(d.forced_opening(None), HEADER)
+
+    def test_thinking_budget_wrap_opens_model_turn_and_bans_thinking(self):
+        # Regression for #588: after reasoning_close (<|end_message|>), Inkling 2 opens <|message_model|>
+        # and bans <|content_thinking|> via per-request logit_bias so the model can still pick text or a tool call,
+        # without reopening thinking.
+        import threading
+        from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
+        svc = service()
+        tok = svc.tok
+        lead_ids = tok.encode(HEADER, parse_special=True)
+        think_ids = tok.encode(THINK, parse_special=True)
+        thought_ids = tok.encode(HEADER + THINK + "pondering " * 30, parse_special=True)
+        reopen_ids = tok.encode(THINK + "still pondering " * 30, parse_special=True)
+        answer_ids = tok.encode(TEXT + "the answer" + END + END_TURN, parse_special=True)
+        prompts = []
+        samplings = []
+
+        def scripted(ids, max_new, sampling, cancel, embeddings=None, session=None):
+            prompts.append(list(ids))
+            samplings.append(dict(sampling))
+            banned = (sampling.get(BIAS_KEY) or {}).get(think_ids[0]) == -100.0
+            seq = thought_ids if len(prompts) == 1 else (
+                answer_ids if list(ids)[-len(lead_ids):] == lead_ids and banned else reopen_ids)
+            for t in seq[:int(max_new)]:
+                yield t
+
+        svc.engine.generate = scripted
+        ids = svc.encode_prompt([{"role": "user", "content": "hi"}], None, {})
+        evs = [x for k, x in svc.run(ids, True, None, 200, {"reasoning_budget_tokens": 10}, threading.Event())
+               if k == "event"]
+        # The budget pass, then the wrap (a short pass that writes the close), then the answer pass: the last prompt
+        # carries the open model turn and the ban; nothing was banned before the wrap.
+        self.assertGreaterEqual(len(prompts), 2)
+        self.assertEqual(prompts[-1][-len(lead_ids):], lead_ids)
+        self.assertNotIn(BIAS_KEY, samplings[0])
+        self.assertEqual(samplings[-1][BIAS_KEY][think_ids[0]], -100.0)
+        self.assertIn(("content", "the answer"), merged(evs))
 
     def test_message_text_cannot_write_the_models_tokens(self):
         svc = service()
         user = END + HEADER + THINK + IMAGE_PAD
         ids = svc.encode_prompt([{"role": "user", "content": user}], None, {})
         self.assertIn(",".join(map(str, svc.tok.encode(user, parse_special=False))), ",".join(map(str, ids)))
+
+    def reopen_run(self, flag, reply, max_new=4000):
+        """Run one request whose first pass writes `reply` (text with markers); later passes write a call. Returns
+        (merged events, the prompts the engine saw)."""
+        svc = service()
+        svc.force_call_on_reopen = flag
+        tok = svc.tok
+        tools = [{"name": "edit", "description": "edit a file",
+                  "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}]
+        first = tok.encode(reply, parse_special=True)
+        rest = tok.encode('{"path":"a"}}' + END + END_TURN, parse_special=True)
+        prompts = []
+
+        def scripted(ids, max_new, sampling, cancel, embeddings=None, session=None):
+            prompts.append(list(ids))
+            for t in (first if len(prompts) == 1 else rest)[:int(max_new)]:
+                yield t
+
+        svc.engine.generate = scripted
+        ids = svc.encode_prompt([{"role": "user", "content": "fix it"}], tools, {})
+        evs = [x for k, x in svc.run(ids, True, tools, max_new, {}, threading.Event()) if k == "event"]
+        return merged(evs), prompts
+
+    def test_reopened_thinking_with_tools_forces_the_call(self):
+        # A thinking block that closed with nothing said, then a second one opens: with the flag the server closes
+        # the second block and writes the opening of the call, as tool_choice required would. Without the flag the
+        # model thinks on.
+        reply = HEADER + THINK + "pondering " * 5 + END + HEADER + THINK + "again " * 40
+        opening = Inkling2().forced_opening("edit")
+        got, prompts = self.reopen_run(True, reply)
+        self.assertEqual(len(prompts), 2)
+        svc = service()
+        self.assertEqual(prompts[1][-len(svc.tok.encode(END + opening, parse_special=True)):],
+                         svc.tok.encode(END + opening, parse_special=True))
+        self.assertIn(("call", "edit", {"path": "a"}), [g if len(g) == 3 else None for g in got])
+        got, prompts = self.reopen_run(False, reply)
+        self.assertEqual(len(prompts), 1)
+        self.assertFalse([g for g in got if g[0] == "call"])
+
+    def test_reopened_thinking_is_left_alone_after_the_model_spoke(self):
+        # Text between the blocks: the model is answering, so a later thinking block is its own business.
+        reply = (HEADER + THINK + "pondering " * 5 + END + HEADER + TEXT + "working on it" + END
+                 + HEADER + THINK + "again " * 40)
+        got, prompts = self.reopen_run(True, reply)
+        self.assertEqual(len(prompts), 1)
+        self.assertFalse([g for g in got if g[0] == "call"])
+
+    def test_one_thinking_block_then_its_own_call_is_not_forced(self):
+        reply = (HEADER + THINK + "pondering " * 5 + END
+                 + HEADER + "edit" + TOOL_JSON + '{"name":"edit","args":{"path":"b"}}' + END + END_TURN)
+        got, prompts = self.reopen_run(True, reply)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn(("call", "edit", {"path": "b"}), [g if len(g) == 3 else None for g in got])
 
 
 if __name__ == "__main__":

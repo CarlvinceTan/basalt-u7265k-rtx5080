@@ -168,6 +168,17 @@ void test_complement_plan() {
     require(!make_cache_complement_plan(2, 3, {3, 5}, {{2, 0}}, {}, offsets, bytes, error),
             "out-of-range pair accepted");
     require(!make_cache_complement_plan(2, 3, {0, 5}, {}, {}, offsets, bytes, error), "zero-size layer accepted");
+
+    // An odd-sized layer must not take the following page-sized experts off the page grid.
+    constexpr uint64_t page = 4096;
+    require(make_cache_complement_plan(3, 3, {page, cache_complement_stride(page + 64, page), page},
+                                        {{1, 0}, {1, 2}}, {}, offsets, bytes, error), error);
+    std::vector<uint64_t> starts;
+    for (uint64_t off : offsets)
+        if (off != kNoCacheComplement) starts.push_back(off);
+    const auto cuts = basalt::core::ram_pin_slices(starts, bytes, page, 2 * page);
+    require(cuts == std::vector<uint64_t>({0, 2 * page, 5 * page, 7 * page, 8 * page}),
+            "mixed expert sizes removed registration cuts");
 }
 
 void test_resident_lend_region() {
@@ -195,7 +206,7 @@ void test_resident_lend_region() {
     require(budget_lend_room(10, 10) == 10, "a budget of exactly the complement must keep the lend region");
     require(budget_lend_room(68, 39) == 68, "a budget above the complement must give the lend region its rest");
     require(budget_lend_room(17, 10) - 10 == 7, "the lend region's room is what the budget has after the complement");
-    // the caller asks with the complement plus the adaptive swaps' free places (#342, #366): a budget that holds the
+    // the caller asks with the complement plus the adaptive swaps' free places: a budget that holds the
     // experts but not the places keeps no lend region, so the places stay; one that holds both keeps it
     constexpr uint64_t experts = 3779, places = 75;   // 37.79 GiB and 749 MiB, in 10 MiB
     require(budget_lend_room(3700, experts + places) == 0, "a budget short of the experts kept the lend region");
@@ -205,7 +216,7 @@ void test_resident_lend_region() {
     require(budget_lend_room(3900, experts + places) == 3900, "a budget above both must give the lend region its rest");
 }
 
-// A 62 GiB machine with swap, one card, a third of the experts left in the file (issue #285): the tier leaves the OS
+// A 62 GiB machine with swap, one card, a third of the experts left in the file: the tier leaves the OS
 // file cache its floor beside the reserve, so the experts read from the file and the rest of the system keep their RAM.
 void test_file_cache_keep() {
     using basalt::core::FileCache;
@@ -230,6 +241,19 @@ void test_file_cache_keep() {
             "the file cache keeps at least its minimum");
     // everything in the file (no RAM above the reserve): the whole largest layer twice and a chunk
     require(file_cache_floor(want, want, FileCache{4 * kGiB, kGiB}) == 9 * kGiB + 2, "two whole layers and a chunk");
+    // a sliver short (#905: 42.71 GiB free, a 4.2 GiB reserve, a 37.6 GiB complement page-locked): the cache keeps the
+    // shortfall, not its whole floor, so about twice the sliver is left in the file instead of the floor and the sliver
+    const uint64_t tight_avail = (uint64_t) (42.71 * kGiB), tight_reserve = (uint64_t) (4.2 * kGiB);
+    const uint64_t tight_want = (uint64_t) (37.6 * kGiB);
+    const uint64_t short_bytes = tight_want - ram_tier_room(tight_avail, tight_reserve, true);
+    const uint64_t tight_keep = file_cache_keep(tight_avail, tight_reserve, true, tight_want, flash);
+    const uint64_t tight_file = tight_want - ram_tier_room(tight_avail, tight_reserve + tight_keep, true);
+    require(short_bytes > 0 && short_bytes < kGiB / 4, "the complement is a sliver short");
+    require(tight_keep == short_bytes, "the keep is the shortfall");
+    require(tight_file < kGiB / 2, "a sliver short leaves well under a GiB in the file");
+    // short by more than the floor: the whole floor, as before
+    require(file_cache_keep(30 * kGiB, tight_reserve, true, tight_want, flash) >= kMinFileCacheBytes,
+            "a tier far short keeps the whole floor");
 }
 
 void test_plan_reserve() {
@@ -240,7 +264,7 @@ void test_plan_reserve() {
     require(plan_reserve(2 * kGiB) == 2 * kGiB + kPostPlanHostBytes, "the plan leaves the reserve and the late allowance");
     require(plan_reserve(0) == 0, "a guard that is off leaves nothing");
     // a tier sized against plan_reserve() still has the guard's line free after the engine takes its late memory, where one
-    // sized against the reserve alone ends on it (#339)
+    // sized against the reserve alone ends on it
     const uint64_t avail = 55 * kGiB, reserve = 2 * kGiB;
     const uint64_t on_line = avail - ram_tier_room(avail, reserve, false);
     const uint64_t with_allowance = avail - ram_tier_room(avail, plan_reserve(reserve), false);
@@ -482,6 +506,41 @@ void test_host_memory() {
     // no /proc/self/cgroup at all: MemAvailable alone
     require(host_available_memory(m, mi, (t.path / "missing").string(), root) && m.available == 100 * GiB &&
                 m.cgroup_limit == ~0ull, "no cgroup file");
+    // CMA pageblocks cannot back a long-term pin: the larger of CmaTotal and CmaFree (reported even with CmaTotal 0)
+    // leaves `pinnable`, never `available`; a cgroup room below that caps both
+    require(probe("") && m.pinnable == 100 * GiB, "no CmaFree: pinnable is the available RAM");
+    put("meminfo", "MemTotal: 134217728 kB\nMemFree: 94371840 kB\nMemAvailable: 104857600 kB\nCmaTotal: 0 kB\n"
+                   "CmaFree: 13631488 kB\n");
+    require(probe("") && m.available == 100 * GiB && m.pinnable == 87 * GiB, "CmaFree left out of pinnable");
+    require(m.free == 90 * GiB && m.cma_free == 13 * GiB && m.cma_total == 0, "MemFree, CmaFree and CmaTotal read");
+    put("fs/box/memory.max", "48G\n");
+    require(!probe("0::/box\n") && m.free == 90 * GiB && m.cma_free == 13 * GiB,
+            "a malformed cgroup file keeps the meminfo figures");
+    put("fs/box/memory.max", std::to_string(48 * GiB) + "\n");   // the v2 group above, its limit back
+    require(probe("0::/box\n") && m.available == 36 * GiB - 48 * GiB / 64 && m.pinnable == m.available,
+            "a cgroup room below the pinnable RAM caps it");
+    put("fs/box/memory.max", std::to_string(112 * GiB) + "\n");   // a room between the pinnable and available RAM
+    require(probe("0::/box\n") && m.available == 100 * GiB - 112 * GiB / 64 && m.pinnable == 87 * GiB,
+            "a cgroup room above the pinnable RAM keeps CmaFree out");
+    put("meminfo", "MemTotal: 134217728 kB\nMemAvailable: 104857600 kB\nCmaTotal: 20971520 kB\nCmaFree: 2097152 kB\n");
+    require(probe("") && m.available == 100 * GiB && m.pinnable == 80 * GiB,
+            "the cache in CMA pageblocks counted as pinnable");
+    put("meminfo", "MemTotal: 134217728 kB\nMemAvailable: 104857600 kB\nCmaFree: 125829120 kB\n");
+    require(probe("") && m.available == 100 * GiB && m.pinnable == 0, "CmaFree above MemAvailable: nothing pinnable");
+    // a pinned fill whose end leaves fewer free pages outside the CMA pageblocks than in them takes base pages
+    HostMemory cma{100 * GiB, ~0ull, 87 * GiB, 100 * GiB, 13 * GiB};
+    HostMemory cached{100 * GiB, ~0ull, 87 * GiB, 23 * GiB, 13 * GiB};   // most of the RAM is page cache
+    HostMemory cma_cached{100 * GiB, ~0ull, 87 * GiB, 40 * GiB, 0, 13 * GiB};   // the CMA pageblocks hold cache
+    HostMemory room_only{100 * GiB, ~0ull, 80 * GiB, 95 * GiB, 2 * GiB, 20 * GiB};   // only the pinnable room says so
+    HostMemory small_cma{100 * GiB, ~0ull, 100 * GiB, 1 * GiB, 32ull << 20};      // a CMA area below the floor
+    require(!basalt::core::pin_reaches_cma(60 * GiB, cma) && basalt::core::pin_reaches_cma(80 * GiB, cma) &&
+                basalt::core::pin_reaches_cma(1 * GiB, cached) && basalt::core::pin_reaches_cma(30 * GiB, cma_cached) &&
+                !basalt::core::pin_reaches_cma(20 * GiB, cma_cached) &&
+                basalt::core::pin_reaches_cma(70 * GiB, room_only) &&
+                !basalt::core::pin_reaches_cma(99 * GiB, small_cma) &&
+                !basalt::core::pin_reaches_cma(99 * GiB, HostMemory{100 * GiB, ~0ull, 100 * GiB}),
+            "pin_reaches_cma");
+    put("meminfo", "MemTotal: 134217728 kB\nMemAvailable: 104857600 kB\n");
     // no MemAvailable: the RAM cannot be determined
     put("meminfo-old", "MemTotal: 134217728 kB\nMemFree: 1024 kB\n");
     require(!host_available_memory(m, (t.path / "meminfo-old").string(), cg, root), "no MemAvailable accepted");
@@ -493,6 +552,17 @@ void test_host_memory() {
     const uint64_t avail = available_memory();
     require(host_available_memory(m) && avail > 0 && avail <= m.available + GiB && m.available <= avail + GiB,
             "available_memory() is not the host reading");
+    // ram_budget() and pinnable_memory() take the pinnable reading
+    bool known = false;
+    const uint64_t pinnable = pinnable_memory(), budget = ram_budget(&known), reserve = ram_reserve();
+    const uint64_t want = pinnable > reserve ? pinnable - reserve : 0;
+    require(host_available_memory(m) && pinnable <= m.pinnable + GiB && m.pinnable <= pinnable + GiB && known &&
+                budget <= want + GiB && want <= budget + GiB,
+            "ram_budget() or pinnable_memory() is not the pinnable reading");
+    // ram_budget(.., false), for memory that is not pinned, takes the available reading
+    const uint64_t unpinned = ram_budget(&known, false), plain = avail > reserve ? avail - reserve : 0;
+    require(known && unpinned <= plain + GiB && plain <= unpinned + GiB,
+            "ram_budget(pinned=false) is not the available reading");
 }
 
 // A container whose own cgroup namespace shows its group as the mount's root, while /proc/self/cgroup names the

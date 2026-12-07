@@ -133,7 +133,8 @@ class MaxTokens(unittest.TestCase):
                 self.assertIn("exceeds the context", b["error"]["message"])
                 self.assertIn("--fit-max-tokens", b["error"]["message"])     # says how to get past it
                 self.assertIn('"fit-max-tokens": true', b["error"]["message"])
-                self.assertIn('"server" section', b["error"]["message"])
+                self.assertIn('"engine" section', b["error"]["message"])     # it is a model setting, not the server's
+                self.assertNotIn('"server" section', b["error"]["message"])
                 self.assertNotIn(".json", b["error"]["message"])
                 self.assertRegex(b["error"]["message"], r"at most \d+ here")
 
@@ -525,7 +526,7 @@ class StopStrings(unittest.TestCase):
     def post(self, api, stream, **extra):
         """-> (status, text, finish or stop_reason, stop_sequence, the streamed text pieces)"""
         path = "/v1/chat/completions" if api == "openai" else "/v1/messages"
-        body = {"model": "basalt", "max_tokens": 200, "stream": stream, "messages": [{"role": "user", "content": "hi"}],
+        body = {"model": "basalt", "max_tokens": 400, "stream": stream, "messages": [{"role": "user", "content": "hi"}],
                 **extra}
         req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(), headers={
             "Content-Type": "application/json", "anthropic-version": "2023-06-01"})
@@ -619,6 +620,35 @@ class StopStrings(unittest.TestCase):
         self.assertEqual(m.push("s> d"), "")
         self.assertEqual(m.hit, "</s>")
         self.assertEqual(m.push("more"), "")
+
+    def test_stop_sequence_hit_during_parser_finish_updates_finish_reason(self):
+        # OutputParser holds trailing newlines in buf as a potential gap before <tool_call>;
+        # if max_tokens cuts right after them and stop=["\n\n"], finish() hits the stop string -> "stop", not "length".
+        tok = ByteTokenizer()
+        script = "abc\n\nxyz"
+        svc = Service(MockEngine(tok, script, max_context=CTX), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        try:
+            for path, body in (
+                ("/v1/chat/completions", {"model": "basalt", "max_tokens": 5, "reasoning_effort": "none",
+                                          "stop": ["\n\n"], "messages": [{"role": "user", "content": "hi"}]}),
+                ("/v1/messages", {"model": "basalt", "max_tokens": 5, "thinking": {"type": "disabled"},
+                                  "stop_sequences": ["\n\n"], "messages": [{"role": "user", "content": "hi"}]}),
+            ):
+                req = urllib.request.Request(base + path, data=json.dumps(body).encode(), headers={
+                    "Content-Type": "application/json", "anthropic-version": "2023-06-01"})
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    res = json.loads(r.read())
+                if path == "/v1/chat/completions":
+                    self.assertEqual(res["choices"][0]["finish_reason"], "stop")
+                    self.assertEqual(res["choices"][0]["message"]["content"], "abc")
+                else:
+                    self.assertEqual((res["stop_reason"], res["stop_sequence"]), ("stop_sequence", "\n\n"))
+                    self.assertEqual("".join(b["text"] for b in res["content"] if b["type"] == "text"), "abc")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 class EffortAtTheEnd(unittest.TestCase):
@@ -1037,8 +1067,9 @@ class ClientShapes(unittest.TestCase):
         v = Vision.__new__(Vision)
         v.dir, v.lock, v.cache, v.cache_bytes, v.pinned = Path(tempfile.mkdtemp(prefix="basalt-vision-test-")), threading.Lock(), {}, 0, {}
         v.proc = mock.Mock(stdin=Gone())
-        with self.assertRaises(BrokenPipeError):
+        with self.assertRaisesRegex(ValueError, "the vision encoder stopped"):
             v.encode([b"png"])
+        self.assertTrue(v.stopped)
         self.assertEqual(list(v.dir.iterdir()), [])
         v.dir.rmdir()
 
@@ -1245,16 +1276,38 @@ class GpuChoice(unittest.TestCase):
         self.assertEqual(gpu_text([0, 1]), "0,1")
         self.assertEqual(gpu_text(1), "1")
         self.assertEqual(gpu_text(None), "")
-        for good in (None, "", "auto", "0", "1,0", [0, 1]):
-            check_gpu(good)
-        for bad in ("a,b", "0,0", "-1", "0,"):
-            with self.assertRaises(ValueError):
-                check_gpu(bad)
+        for good in ((None,), ("",), ("0",), ("1,0", "peer"), ([0, 1], "split"), ("all", "tensor"), ("all",), (0,), ("0,1", "peer", "3,1"),
+                     ([0, 1], "split", [3, 1]), ("all", "peer", "1,1,1"), ("0,1", "pool"), ("all", "pool")):
+            check_gpu(*good)
+        texts = {("auto",): 'gpu "auto": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md',
+                 ("a,b",): 'gpu "a,b": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md',
+                 ("0,0",): 'gpu "0,0": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md',
+                 ("-1",): 'gpu "-1": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md',
+                 ("0,",): 'gpu "0,": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md',
+                 ("0,1",): "gpu 0,1 names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md",
+                 ("0,1,2", None, "1,1,1"): "gpu 0,1,2 names 3 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md",
+                 ("0,1", "auto"): 'gpu-mode "auto": expected peer, split, tensor or pool; see docs/configuration/gpus.md',
+                 ("0", "pool"): 'gpu-mode pool: gpu names one card (gpu "0"); a mode needs two or more',
+                 ("0,1", "pool", "1,1"): "gpu-share is unavailable with gpu-mode pool: each GPU runs a full replica",
+                 ("0", "peer"): 'gpu-mode peer: gpu names one card (gpu "0"); a mode needs two or more',
+                 (None, "split"): 'gpu-mode split: gpu names one card (gpu "0"); a mode needs two or more',
+                 ("0", None, "1"): 'gpu-share: gpu names one card (gpu "0"); shares need two or more',
+                 ("0,1", "peer", "3"): 'gpu-share "3": expected one positive number per card of gpu (2 cards), like 3,1',
+                 ("0,1", "peer", "0,1"): 'gpu-share "0,1": expected one positive number per card of gpu (2 cards), like 3,1',
+                 ("0,1", "peer", "a,b"): 'gpu-share "a,b": expected one positive number per card of gpu (2 cards), like 3,1',
+                 ("all", "peer", "-1,1"): 'gpu-share "-1,1": expected one positive number per card of gpu, like 3,1'}
+        for args, text in texts.items():
+            with self.assertRaises(ValueError, msg=args) as e:
+                check_gpu(*args)
+            self.assertEqual(str(e.exception), text)
         ok = mock.Mock(returncode=0, stderr="",
                        stdout='{"devices":"1,0","cards":[{"smi":1},{"smi":0}],"notes":[],"warning":"","error":""}\n')
         with mock.patch("subprocess.run", return_value=ok) as run:
             self.assertEqual(model_plan("/x/basalt", "/m.basalt", "1,0", ["--kv", "int8"])["devices"], "1,0")
             self.assertEqual(run.call_args.args[0], ["/x/basalt", "--model", "/m.basalt", "--kv", "int8", "--gpu-plan", "--gpu", "1,0"])
+            model_plan("/x/basalt", "/m.basalt", [1, 0], [], "peer", [3, 1])
+            self.assertEqual(run.call_args.args[0], ["/x/basalt", "--model", "/m.basalt", "--gpu-plan", "--gpu", "1,0", "--gpu-mode", "peer",
+                                                     "--gpu-share", "3,1"])
             model_plan("/x/basalt", "/m.basalt", None, [])
             self.assertEqual(run.call_args.args[0], ["/x/basalt", "--model", "/m.basalt", "--gpu-plan"])
         bad = mock.Mock(returncode=2, stderr="", stdout='{"devices":"","cards":[],"notes":[],"warning":"","error":"gpu 2: 2 GPUs are visible (0-1)"}')
@@ -2735,10 +2788,20 @@ class UsageAndStatus(unittest.TestCase):
         self.assertEqual(last["timings"]["cache_n"], ClockedEngine.REUSED)
 
     def test_anthropic(self):
-        u = self.chat("/v1/messages")["usage"]
+        b = self.chat("/v1/messages")
+        u, t = b["usage"], b["timings"]
         self.assertEqual(u["cache_read_input_tokens"], ClockedEngine.REUSED)
         self.assertEqual(u["input_tokens"] + u["cache_read_input_tokens"], len(self.engine.last_prompt))
         self.assertGreater(u["output_tokens"], 0)
+        self.assertEqual(t["cache_n"], ClockedEngine.REUSED)
+        self.assertEqual(t["prompt_n"] + t["cache_n"], u["input_tokens"] + u["cache_read_input_tokens"])
+        self.assertEqual(t["predicted_n"], u["output_tokens"])
+        self.assertAlmostEqual(t["predicted_per_second"], 50.0, delta=0.1)            # 20 ms a token
+
+    def test_anthropic_stream(self):
+        delta = next(e for e in self.chat("/v1/messages", stream=True) if e["type"] == "message_delta")
+        self.assertEqual(delta["usage"]["cache_read_input_tokens"], ClockedEngine.REUSED)
+        self.assertEqual(delta["timings"]["cache_n"], ClockedEngine.REUSED)
 
     def test_v1_status(self):
         self.chat("/v1/chat/completions")
@@ -2927,6 +2990,76 @@ class SharingTheGpu(unittest.TestCase):
         self.assertEqual(order, ["vision", "engine"])             # the encoder first, as at a start
         self.assertTrue(self.svc.vision.alive())
 
+    def test_crashed_vision_sidecar_restarts_for_next_image(self):
+        td = Path(tempfile.mkdtemp(prefix="basalt-vision-recover-"))
+        self.addCleanup(lambda: shutil.rmtree(td, ignore_errors=True))
+
+        class CrashingSidecar:
+            running = True
+            restarts = 0
+            failed_once = False
+
+            def alive(self):
+                return self.running
+
+            def read(self, sources, allowed=None):
+                return [b"png" for _ in sources]
+
+            def encode(self, datas):
+                if not self.running:
+                    raise ValueError("the image could not be read: the vision encoder stopped")
+                if not self.failed_once:
+                    self.failed_once = True
+                    self.running = False
+                    raise ValueError("the image could not be read: the vision encoder stopped")
+                out = td / "ok.sve"
+                out.write_bytes(b"SVE1")
+                return out, [4 for _ in datas]
+
+            def restart(self):
+                self.restarts += 1
+                self.running = True
+
+        self.svc.vision = CrashingSidecar()
+        # Engine is already loaded and holding VRAM; restarting only the vision sidecar must not trip
+        # min_free_vram_mib or re-run before_load.
+        mark = td / "before_load_ran"
+        self.svc.before_load = [sys.executable, "-c", f"open({str(mark)!r}, 'w').close()"]
+        self.svc.min_free_vram_mib = 8000
+        self.svc.free_vram_mib = lambda: 500
+        img_req = {
+            "model": "basalt",
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                {"type": "text", "text": "describe"},
+            ]}],
+        }
+        s1, b1 = self.req("/v1/chat/completions", img_req)
+        self.assertEqual(s1, 400, b1)
+        self.assertIn("the vision encoder stopped", b1["error"]["message"])
+        self.assertFalse(self.svc.vision.alive())
+
+        s2, b2 = self.req("/v1/chat/completions", img_req)
+        self.assertEqual(s2, 200, b2)
+        self.assertEqual(self.svc.vision.restarts, 1)
+        self.assertEqual(self.engine.starts, 0)
+        self.assertFalse(mark.exists())
+        self.assertTrue(self.svc.vision.alive())
+
+        # A request that already passed load() before the sidecar died still restarts it inside _encode_media().
+        self.svc.vision.running = False
+        ids, _, _ = self.svc.prepare(
+            [{"role": "user", "content": [
+                {"type": "image", "source": "data:image/png;base64,AA=="},
+                {"type": "text", "text": "describe"},
+            ]}],
+            None, {}, 32,
+        )
+        self.assertTrue(ids)
+        self.assertEqual(self.svc.vision.restarts, 2)
+        self.assertFalse(mark.exists())
+        self.assertTrue(self.svc.vision.alive())
+
     def test_off_by_default(self):
         self.assertEqual((self.svc.idle_unload_s, self.svc.min_free_vram_mib, self.svc.before_load), (0, 0, None))
         self.assertEqual(self.req("/health")[1]["loaded"], True)
@@ -3016,7 +3149,7 @@ class ThinkingBudget(unittest.TestCase):
 
     def openai(self, **extra):
         return self.post("/v1/chat/completions", {"model": "basalt", "messages": [{"role": "user", "content": "2+2?"}],
-                                                  "max_tokens": 400, **extra})
+                                                  "max_tokens": 600, **extra})
 
     def test_off_by_default(self):
         code, b = self.openai()
@@ -3059,16 +3192,16 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(self.svc.history[-1]["prompt_ms"], TimedThinkingEngine.READ)
 
     def test_the_budget_wraps_up_the_thinking(self):
-        from serve.service import REASONING_CLOSE
+        from serve.service import REASONING_WRAP_UP
         code, b = self.openai(reasoning_budget_tokens=20)
         self.assertEqual(code, 200, b)
         msg = b["choices"][0]["message"]
-        wrap = REASONING_CLOSE.split("</think>")[0]
+        wrap = REASONING_WRAP_UP.split("</think>")[0]
         self.assertEqual(msg["reasoning_content"], ThinkingEngine.THOUGHT[:20] + wrap)
         self.assertEqual(msg["content"], ThinkingEngine.ANSWER)
         self.assertEqual(b["choices"][0]["finish_reason"], "stop")
         first, second = self.engine.prompts
-        extra = self.tok.encode(REASONING_CLOSE, parse_special=True)
+        extra = self.tok.encode(REASONING_WRAP_UP, parse_special=True)
         self.assertEqual(second, first + self.tok.encode(ThinkingEngine.THOUGHT[:20]) + extra)   # a prefix + more
         self.assertEqual(b["usage"]["completion_tokens"], 20 + len(extra) + len(ThinkingEngine.ANSWER) + 1)
         self.assertEqual(b["usage"]["prompt_tokens"], len(first))
@@ -3150,22 +3283,48 @@ class ThinkingBudget(unittest.TestCase):
 
     def test_answer_room_wraps_up_long_thinking_without_a_budget(self):
         """From max_tokens 1024 on, thinking with no budget keeps the answer a quarter of the cap: 1024 - 512."""
-        from serve.service import REASONING_CLOSE
+        from serve.service import REASONING_WRAP_UP
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4               # 736 reasoning tokens, more than the 512
         code, b = self.openai(max_tokens=1024)
         self.assertEqual(code, 200, b)
         msg = b["choices"][0]["message"]
-        self.assertEqual(msg["reasoning_content"], self.engine.THOUGHT[:512] + REASONING_CLOSE.split("</think>")[0])
+        self.assertEqual(msg["reasoning_content"], self.engine.THOUGHT[:512 - self.svc.wrap_up_cost()] + REASONING_WRAP_UP.split("</think>")[0])
         self.assertEqual(msg["content"], ThinkingEngine.ANSWER)
         self.assertEqual(b["choices"][0]["finish_reason"], "stop")
 
     def test_answer_room_cuts_a_budget_at_or_near_max_tokens(self):
-        from serve.service import REASONING_CLOSE
+        from serve.service import REASONING_WRAP_UP
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
         code, b = self.openai(max_tokens=1024, reasoning_budget_tokens=1000)
         self.assertEqual(code, 200, b)
         msg = b["choices"][0]["message"]
-        self.assertEqual(msg["reasoning_content"], self.engine.THOUGHT[:512] + REASONING_CLOSE.split("</think>")[0])
+        self.assertEqual(msg["reasoning_content"], self.engine.THOUGHT[:512 - self.svc.wrap_up_cost()] + REASONING_WRAP_UP.split("</think>")[0])
+        self.assertEqual(msg["content"], ThinkingEngine.ANSWER)
+
+    def test_the_answer_keeps_its_whole_reserve_after_the_wrap_up(self):
+        """#1289: the wrap-up written at the answer room's limit is the thinking's. An answer that needs the whole
+        reserve (512 of a 1024 cap, its end token included) is not cut by the wrap-up's tokens."""
+        from serve.service import REASONING_WRAP_UP
+        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 8
+        self.engine.ANSWER = "4" * 511
+        code, b = self.openai(max_tokens=1024)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertTrue(msg["reasoning_content"].endswith(REASONING_WRAP_UP.split("</think>")[0]))
+        self.assertEqual((msg["content"], b["choices"][0]["finish_reason"]), (self.engine.ANSWER, "stop"))
+        self.assertEqual(b["usage"]["completion_tokens"], 1024)
+
+    def test_a_cap_too_small_for_the_wrap_up_closes_the_thinking_plainly(self):
+        """A cap that cannot hold the wrap-up past the answer's reserve: the thinking keeps the rest of the cap and the
+        bare close ends it."""
+        from serve.service import REASONING_CLOSE
+        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
+        cap = 2 * self.svc.wrap_up_cost()                   # the reserve is half: no room for the wrap-up past it
+        self.assertFalse(self.svc.wrap_up_fits(cap))
+        code, b = self.openai(max_tokens=cap)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertEqual(msg["reasoning_content"], self.engine.THOUGHT[:cap // 2] + REASONING_CLOSE.split("</think>")[0])
         self.assertEqual(msg["content"], ThinkingEngine.ANSWER)
 
     def test_answer_room_zero_reserves_nothing(self):
@@ -3176,14 +3335,14 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
 
     def test_answer_room_auto_halves_small_caps_without_a_budget(self):
-        from serve.service import REASONING_CLOSE
+        from serve.service import REASONING_WRAP_UP
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
         for cap in (200, 400, 700):
             with self.subTest(cap=cap):
                 code, b = self.openai(max_tokens=cap)
                 self.assertEqual(code, 200, b)
                 msg = b["choices"][0]["message"]
-                self.assertEqual(msg["reasoning_content"], self.engine.THOUGHT[:cap // 2] + REASONING_CLOSE.split("</think>")[0])
+                self.assertEqual(msg["reasoning_content"], self.engine.THOUGHT[:cap // 2 - self.svc.wrap_up_cost()] + REASONING_WRAP_UP.split("</think>")[0])
                 self.assertEqual(msg["content"], ThinkingEngine.ANSWER)
 
     def test_answer_room_fixed_reserve_lets_the_model_think_more(self):
@@ -3205,25 +3364,26 @@ class ThinkingBudget(unittest.TestCase):
                 self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
 
     def test_answer_room_keeps_smaller_budgets_and_clamps_server_defaults(self):
-        from serve.service import REASONING_CLOSE
+        from serve.service import REASONING_WRAP_UP
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
         for default, fields, expected in ((0, {"reasoning_budget_tokens": 100}, 100),
-                                          (100, {}, 100), (1000, {}, 512),
+                                          (100, {}, 100), (1000, {}, 512 - self.svc.wrap_up_cost()),
                                           (1000, {"reasoning_budget_tokens": 100}, 100)):
             with self.subTest(default=default, fields=fields):
                 self.svc.reasoning_budget_tokens = default
                 code, b = self.openai(max_tokens=1024, **fields)
                 self.assertEqual(code, 200, b)
                 self.assertEqual(b["choices"][0]["message"]["reasoning_content"],
-                                 self.engine.THOUGHT[:expected] + REASONING_CLOSE.split("</think>")[0])
+                                 self.engine.THOUGHT[:expected] + REASONING_WRAP_UP.split("</think>")[0])
                 self.assertEqual(b["choices"][0]["message"]["content"], ThinkingEngine.ANSWER)
                 self.assertLessEqual(b["usage"]["completion_tokens"], 1024)
 
     def test_answer_room_uses_the_engine_clipped_cap(self):
         from serve.prompt import PromptText
-        from serve.service import REASONING_CLOSE
+        from serve.service import REASONING_WRAP_UP
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
         self.engine.takes_text = True
+        self.svc.fit_max_tokens = True      # the engine cuts the cap of a prompt that asks it to (clip=1) and refuses others
         original = self.engine.generate
 
         effective_cap = 1024
@@ -3241,14 +3401,14 @@ class ThinkingBudget(unittest.TestCase):
         code, b = self.openai(max_tokens=8192)
         self.assertEqual(code, 200, b)
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"],
-                         self.engine.THOUGHT[:512] + REASONING_CLOSE.split("</think>")[0])
+                         self.engine.THOUGHT[:512 - self.svc.wrap_up_cost()] + REASONING_WRAP_UP.split("</think>")[0])
         self.assertEqual(b["choices"][0]["message"]["content"], ThinkingEngine.ANSWER)
         self.assertLessEqual(b["usage"]["completion_tokens"], 1024)
         effective_cap = 400
         code, b = self.openai(max_tokens=8192)
         self.assertEqual(code, 200, b)
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"],
-                         self.engine.THOUGHT[:200] + REASONING_CLOSE.split("</think>")[0])
+                         self.engine.THOUGHT[:200 - self.svc.wrap_up_cost()] + REASONING_WRAP_UP.split("</think>")[0])
         self.assertEqual(b["choices"][0]["message"]["content"], ThinkingEngine.ANSWER)
 
     def _pt_engine(self):
@@ -3270,7 +3430,7 @@ class ThinkingBudget(unittest.TestCase):
         self.engine.generate = pt
 
     def test_thinking_budget_caps_the_thinking_not_the_reply_on_the_text_path(self):
-        # issue #512: the engine answers PT with the pass's cap (the budget); that must not become the total cap
+        # the engine answers PT with the pass's cap (the budget); that must not become the total cap
         self.engine.max_context = 16384
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 40           # far longer than any budget below
         self._pt_engine()
@@ -3280,12 +3440,13 @@ class ThinkingBudget(unittest.TestCase):
                 code, b = self.openai(max_tokens=3000, **field)
                 self.assertEqual(code, 200, b)
                 msg = b["choices"][0]["message"]
-                self.assertTrue(790 <= len(msg["reasoning_content"]) <= 802, len(msg["reasoning_content"]))   # stopped at the budget
+                wrap = len(self.svc.dialect.reasoning_wrap_up) - len(self.svc.dialect.reasoning_close)
+                self.assertTrue(790 + wrap <= len(msg["reasoning_content"]) <= 802 + wrap, len(msg["reasoning_content"]))   # stopped at the budget
                 self.assertEqual(msg["content"], ThinkingEngine.ANSWER)
                 self.assertEqual(b["choices"][0]["finish_reason"], "stop")
                 self.assertGreater(b["usage"]["completion_tokens"], 800)
                 self.assertLessEqual(b["usage"]["completion_tokens"], 3000)
-        code, b = self.openai(max_tokens=16384, thinking_budget_tokens=4096)
+        code, b = self.openai(max_tokens=16000, thinking_budget_tokens=4096)   # a cap that fits beside the prompt
         self.assertEqual(code, 200, b)
         self.assertEqual(b["choices"][0]["finish_reason"], "stop")
         self.assertGreater(b["usage"]["completion_tokens"], 4096)
@@ -3320,16 +3481,16 @@ class ThinkingBudget(unittest.TestCase):
                     self.assertGreater(b["usage"]["output_tokens"], 800)
 
     def test_answer_room_reserves_a_quarter_of_an_8192_token_cap(self):
-        from serve.service import REASONING_CLOSE
+        from serve.service import REASONING_WRAP_UP
         self.engine.max_context = 16384
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 40
         code, b = self.openai(max_tokens=8192)
         self.assertEqual(code, 200, b)
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"],
-                         self.engine.THOUGHT[:6144] + REASONING_CLOSE.split("</think>")[0])
+                         self.engine.THOUGHT[:6144 - self.svc.wrap_up_cost()] + REASONING_WRAP_UP.split("</think>")[0])
         self.assertEqual(b["choices"][0]["message"]["content"], ThinkingEngine.ANSWER)
-        extra = self.tok.encode(REASONING_CLOSE, parse_special=True)
-        self.assertEqual(b["usage"]["completion_tokens"], 6144 + len(extra) + len(ThinkingEngine.ANSWER) + 1)
+        extra = self.tok.encode(REASONING_WRAP_UP, parse_special=True)
+        self.assertEqual(b["usage"]["completion_tokens"], 6144 - self.svc.wrap_up_cost() + len(extra) + len(ThinkingEngine.ANSWER) + 1)
 
     def test_answer_room_on_both_apis_streaming_and_nonstreaming(self):
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
@@ -3362,7 +3523,7 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(b["choices"][0]["message"]["content"], ThinkingEngine.ANSWER)
 
     def test_anthropic_stream(self):
-        from serve.service import REASONING_CLOSE
+        from serve.service import REASONING_WRAP_UP
         code, raw = self.post("/v1/messages", {"model": "basalt", "max_tokens": 400, "stream": True,
                                                "reasoning_budget_tokens": 30,
                                                "messages": [{"role": "user", "content": "2+2?"}]})
@@ -3370,13 +3531,13 @@ class ThinkingBudget(unittest.TestCase):
         evs = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
         thinking = "".join(e["delta"].get("thinking", "") for e in evs if e["type"] == "content_block_delta")
         text = "".join(e["delta"].get("text", "") for e in evs if e["type"] == "content_block_delta")
-        self.assertEqual(thinking, ThinkingEngine.THOUGHT[:30] + REASONING_CLOSE.split("</think>")[0])
+        self.assertEqual(thinking, ThinkingEngine.THOUGHT[:30] + REASONING_WRAP_UP.split("</think>")[0])
         self.assertEqual(text, ThinkingEngine.ANSWER)
         self.assertEqual(evs[-2]["delta"]["stop_reason"], "end_turn")
 
     def test_thinking_budget_tokens_is_the_same_budget(self):
-        from serve.service import REASONING_CLOSE
-        wrap = REASONING_CLOSE.split("</think>")[0]
+        from serve.service import REASONING_WRAP_UP
+        wrap = REASONING_WRAP_UP.split("</think>")[0]
         code, b = self.openai(thinking_budget_tokens=20)
         self.assertEqual(code, 200, b)
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"], ThinkingEngine.THOUGHT[:20] + wrap)
@@ -3409,8 +3570,8 @@ class ThinkingBudget(unittest.TestCase):
         return "".join(e["delta"].get("thinking", "") for e in evs if e["type"] == "content_block_delta")
 
     def test_anthropics_budget_tokens_is_the_same_budget(self):
-        from serve.service import REASONING_CLOSE
-        wrap = REASONING_CLOSE.split("</think>")[0]
+        from serve.service import REASONING_WRAP_UP
+        wrap = REASONING_WRAP_UP.split("</think>")[0]
         body = {"model": "basalt", "max_tokens": 400, "stream": True,
                 "messages": [{"role": "user", "content": "2+2?"}]}
         code, raw = self.post("/v1/messages", {**body, "thinking": {"type": "enabled", "budget_tokens": 30}})
@@ -3813,6 +3974,84 @@ class LostStep(unittest.TestCase):
 
     def test_stop_never_acknowledged(self):
         self.run_mode("stop", stream=False)
+
+
+class TemplateAndCollectEdgeCases(unittest.TestCase):
+    def test_chat_template_leading_tool_message_opens_user_turn(self):
+        tpl = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")
+        single = tpl.render([{"role": "tool", "content": "r1"}], enable_thinking=False)
+        self.assertIn("<|im_start|>user\n<tool_response>\nr1\n</tool_response><|im_end|>\n", single)
+        self.assertEqual(single.count("<|im_start|>"), single.count("<|im_end|>") + 1)  # +1 for open assistant turn
+        pair = tpl.render([{"role": "tool", "content": "r1"}, {"role": "tool", "content": "r2"}], enable_thinking=False)
+        self.assertIn("<|im_start|>user\n<tool_response>\nr1\n</tool_response>\n<tool_response>\nr2\n</tool_response><|im_end|>\n", pair)
+
+    def test_collect_handles_early_cancel_before_done(self):
+        from serve.api.anthropic import anthropic_collect
+        from serve.api.openai import openai_collect
+
+        # OpenAI: empty stream, heartbeats only, or role chunk without usage/finish_reason
+        for chunks in ([], [None], [{"id": "c1", "created": 1, "model": "m",
+                                     "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"},
+                                                  "finish_reason": None}]}]):
+            out = openai_collect(chunks)
+            self.assertEqual(out["choices"][0]["finish_reason"], "stop")
+            self.assertIn("usage", out)
+
+        # Anthropic: empty stream, heartbeats only, or stream cancelled mid-tool_use before stop/delta
+        for events in ([], [None], [
+            ("message_start", {"type": "message_start", "message": {
+                "id": "msg_1", "type": "message", "role": "assistant", "model": "m", "content": [],
+                "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 5, "output_tokens": 0}}}),
+            ("content_block_start", {"type": "content_block_start", "index": 0,
+                                     "content_block": {"type": "tool_use", "id": "t1", "name": "f", "input": {}}}),
+            ("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                     "delta": {"type": "input_json_delta", "partial_json": '{"x":'}}),
+        ]):
+            msg = anthropic_collect(events)
+            self.assertEqual(msg["stop_reason"], "end_turn")
+            self.assertEqual(msg["content"], [])
+
+
+class UrlHostFormatting(unittest.TestCase):
+    def test_url_host_formats_ipv6_and_wildcards(self):
+        from serve.server import url_host
+
+        self.assertEqual(url_host("0.0.0.0"), "127.0.0.1")
+        self.assertEqual(url_host(""), "127.0.0.1")
+        self.assertEqual(url_host("::"), "127.0.0.1")
+        self.assertEqual(url_host("::1"), "[::1]")
+        self.assertEqual(url_host("[::1]"), "[::1]")
+        self.assertEqual(url_host("fe80::1"), "[fe80::1]")
+        self.assertEqual(url_host("127.0.0.1"), "127.0.0.1")
+        self.assertEqual(url_host("localhost"), "localhost")
+
+
+class DebugGapWords(unittest.TestCase):
+    """--debug adds --gap-warnings to the engine words, once, and only when the engine knows the flag."""
+
+    def test_the_flag_reaches_the_engine_words_once(self):
+        from serve.server import debug_gap_words
+
+        self.assertEqual(debug_gap_words(True, ["--gap-warnings", "--grammar"], []), ["--gap-warnings"])
+        self.assertEqual(debug_gap_words(False, ["--gap-warnings"], []), [])
+        self.assertEqual(debug_gap_words(True, ["--gap-warnings"], ["--gap-warnings", "10"]), [])
+        self.assertEqual(debug_gap_words(True, ["--gap-warnings"], ["--gap-warnings=10"]), [])
+        self.assertEqual(debug_gap_words(True, ["--grammar"], []), [])        # the engine does not know the flag
+        self.assertEqual(debug_gap_words(True, None, []), [])                 # an engine we could not ask
+
+
+class DebugTraceWords(unittest.TestCase):
+    """--debug adds --trace-ring to the engine words, once, and only when the engine knows the flag."""
+
+    def test_the_flag_reaches_the_engine_words_once(self):
+        from serve.server import debug_trace_words
+
+        self.assertEqual(debug_trace_words(True, ["--trace-ring", "--grammar"], []), ["--trace-ring"])
+        self.assertEqual(debug_trace_words(False, ["--trace-ring"], []), [])
+        self.assertEqual(debug_trace_words(True, ["--trace-ring"], ["--trace-ring", "5"]), [])
+        self.assertEqual(debug_trace_words(True, ["--trace-ring"], ["--trace-ring=5"]), [])
+        self.assertEqual(debug_trace_words(True, ["--grammar"], []), [])      # the engine does not know the flag
+        self.assertEqual(debug_trace_words(True, None, []), [])               # an engine we could not ask
 
 
 if __name__ == "__main__":

@@ -1,3 +1,5 @@
+#include "basalt/kernels/moe_ffn.hpp"
+#include "basalt/core/device_copy.hpp"
 #include "common.hpp"
 #include "expert_plan.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -20,27 +22,73 @@
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace basalt::core {
+
+bool Verifier::tile_layer(int64_t l) const {
+    if (!ar_on() || g_ == nullptr || g_->dense() || l < 0) return false;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    if (!lay.native || (size_t) l >= lay.fmt.size()) return false;
+    const auto& f = lay.fmt[(size_t) l];
+    const basalt::kernels::NativeExpertLayout L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
+    return f.gu_type == 40 && f.up_type == 40 && f.d_type == 40 && f.n_embd == 2048 && f.n_ff == 512 &&
+           L.bytes == basalt::kernels::moe::tail_offset(2048, 512) + 16;
+}
 using namespace verify_detail;
+
+// How many of a layer's m missed experts go over the bus (the rest to the pool) so that both finish together, for each m: the pool
+// at 45 GB/s with a fixed start, the copies at the link's rate (`link_gbps`: measured while windows run, seeded from the probe)
+std::vector<int32_t> Verifier::staged_table(int64_t blob, int stage_slots, double link_gbps) {
+    constexpr double kPoolBytesPerUs = 45e3, kPoolFixUs = 15.0, kStageFixUs = 35.0;
+    const double cpu_us = (double) blob / kPoolBytesPerUs, link_us = (double) blob / (link_gbps * 1e3);
+    std::vector<int32_t> kt((size_t) basalt::kernels::kDmCap + 1, 0);
+    for (int m = 1; m <= basalt::kernels::kDmCap; ++m) {
+        double best = kPoolFixUs + m * cpu_us;
+        for (int k = 1; k <= std::min(m, stage_slots); ++k) {
+            const double t = std::max(kPoolFixUs + (m - k) * cpu_us, kStageFixUs + k * link_us);
+            if (t < best) { best = t; kt[(size_t) m] = k; }
+        }
+    }
+    return kt;
+}
+
+// The link rate the staged copies reach changed: the device tail's staged share is planned again for it
+void Verifier::set_staged_link(double gbps) {
+    link_gbps_ = gbps;
+    DecMoe* d = dm_;
+    if (d == nullptr || d->stage_k == nullptr || d->stage_blob <= 0) return;
+    const std::vector<int32_t> kt = staged_table(d->stage_blob, d->stage_slots, gbps);
+    const OnDevice on_device(device_);
+    (void) basalt::core::device_copy(d->stage_k, kt.data(), kt.size() * 4, cudaMemcpyHostToDevice);
+}
+
+// The staged copies of the last batch window, in ns: [layer * 2] the copy's start and [layer * 2 + 1] its end (0: none this window)
+bool Verifier::link_stamps(std::vector<unsigned long long>& out) {
+    if (link_st_ == nullptr) return false;
+    out.assign((size_t) (le_ - lb_) * 2, 0);
+    const OnDevice on_device(device_);
+    return cudaMemcpy(out.data(), link_st_, out.size() * 8, cudaMemcpyDeviceToHost) == cudaSuccess;
+}
 
 bool Verifier::dm_init(std::string& err) {
     using namespace basalt::kernels;
     const ModelGeometry& g = *g_;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     const char* why = nullptr;
+    // the peer card's kernel holds kVerifyDmMaxT rows; CUDA0's own planners kDmCap entries
+    const bool peers = peer_ != nullptr || !xpeers_.empty();
+    const int rows = peers ? (int) kVerifyDmMaxT : std::min((int) kVerifyDmMaxRows, (int) (kDmCap / std::max<int64_t>(1, ss_->k)));
     if (!lay.native) why = "the experts are not a native pack";
     else if (all_resident_) why = "every expert is resident";
     else if (hits_.h_res == nullptr) why = "no host residency table";
-    else if ((int64_t) max_t_ * ss_->k > kDmCap) why = "the window is too large";
+    else if ((int64_t) std::min(max_t_, rows) * ss_->k > kDmCap) why = "the window is too large";   // (a batch window of more rows than a segment runs the host-planned tail)
     for (int64_t l = 0; why == nullptr && l < g.n_layers; ++l) {
         const auto& f = lay.fmt[(size_t) l];
-        if (!dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type)) why = "an expert format the kernels do not cover";
+        if (!dec_moe_layer_ok(f, peers)) why = "an expert format the kernels do not cover";
     }
     if (why != nullptr) {
         basalt::log::warn("basalt verify", "the device-planned MoE tail is off: %s", why);
@@ -52,7 +100,8 @@ bool Verifier::dm_init(std::string& err) {
     }
     DecMoe* d = new DecMoe;
     dm_ = d;
-    const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = max_t_, K = ss_->k;
+    dm_rows_ = std::min(max_t_, rows);
+    const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = dm_rows_, K = ss_->k;
     d->rings = le_ - lb_;
     d->x_stride = (size_t) (T * N);
     d->xq_stride = (size_t) (T * (N / 32) * 36);
@@ -82,7 +131,7 @@ bool Verifier::dm_init(std::string& err) {
     d->vram = -1;
     if (ok && hits_.slot_off != nullptr && hits_.n_slots > 0)
         ok = cudaMalloc((void**) &d->slot_off, (size_t) hits_.n_slots * 8) == cudaSuccess &&
-             cudaMemcpy(d->slot_off, hits_.slot_off, (size_t) hits_.n_slots * 8, cudaMemcpyHostToDevice) == cudaSuccess;
+             basalt::core::device_copy(d->slot_off, hits_.slot_off, (size_t) hits_.n_slots * 8, cudaMemcpyHostToDevice) == cudaSuccess;
     if (ok)
         ok = cudaMalloc((void**) &d->ptab0, (size_t) LE * 8) == cudaSuccess &&
              cudaMemset(d->ptab0, 0, (size_t) LE * 8) == cudaSuccess;
@@ -102,14 +151,14 @@ bool Verifier::dm_init(std::string& err) {
         d->pin = nullptr;
     }
     // the warm-ups' predictors, quantized once: every layer's router in int8 for the peer's, in 4-bit for the CPU pool's
-    // The fork reads each layer's own blob size (CpuWarm::bytes_l), so packs whose layers' experts differ in size
-    // (UD-Q4_K_XL) can have the warm-up too.  Opt-in, BASALT_WARM=1: on a 265K with DDR5-6000 the pool already reads at
-    // the DRAM limit, and the warm-up's 2-3% faster reads came with as much host time (BASALT_WARM_N=1 and 3).
-    static const bool warm_env = [] { const char* e = std::getenv("BASALT_WARM"); return e && e[0] == '1'; }();
-    const bool uniform = std::all_of(lay.fmt.begin(), lay.fmt.end(), [&](const basalt::kernels::cpu::NativeFmt& f) {
-        return f.bytes == lay.fmt[0].bytes && f.down_off == lay.fmt[0].down_off;
+    // the staged share and the CPU warm-up are for layers with q8 activation rows
+    const bool float_rows = std::any_of(lay.fmt.begin(), lay.fmt.end(), [](const basalt::kernels::cpu::NativeFmt& f) {
+        return f.gu_act == basalt::kernels::cpu::kNativeActF32;
     });
-    const bool cpu_warm = warm_pool_ != nullptr && warm_src_ != nullptr && K <= 16 && (uniform || warm_env);
+    const bool cpu_warm = warm_pool_ != nullptr && warm_src_ != nullptr && K <= 16 && !float_rows &&
+                          std::all_of(lay.fmt.begin(), lay.fmt.end(), [&](const basalt::kernels::cpu::NativeFmt& f) {
+                              return f.bytes == lay.fmt[0].bytes && f.down_off == lay.fmt[0].down_off;
+                          });
     std::vector<int8_t> rq_h;
     std::vector<float> rs_h;
     std::vector<uint8_t> rq4_h;
@@ -134,7 +183,7 @@ bool Verifier::dm_init(std::string& err) {
              cudaMalloc((void**) &d->ptab, (size_t) LE * 8) == cudaSuccess &&
              cudaMemset(d->ptab, 0, (size_t) LE * 8) == cudaSuccess &&
              cudaMalloc((void**) &d->lay, ls.size() * sizeof(NativeExpertLayout)) == cudaSuccess &&
-             cudaMemcpy(d->lay, ls.data(), ls.size() * sizeof(NativeExpertLayout), cudaMemcpyHostToDevice) == cudaSuccess &&
+             basalt::core::device_copy(d->lay, ls.data(), ls.size() * sizeof(NativeExpertLayout), cudaMemcpyHostToDevice) == cudaSuccess &&
              cudaMalloc(&d->pscr, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == cudaSuccess &&
              cudaMemset(d->pscr, 0, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == cudaSuccess &&
              cudaMalloc((void**) &d->parr, 64) == cudaSuccess;
@@ -176,7 +225,7 @@ bool Verifier::dm_init(std::string& err) {
                      cudaMalloc((void**) &x.ptab, (size_t) LE * 8) == cudaSuccess &&
                      cudaMemset(x.ptab, 0, (size_t) LE * 8) == cudaSuccess &&
                      cudaMalloc((void**) &x.lay, ls.size() * sizeof(NativeExpertLayout)) == cudaSuccess &&
-                     cudaMemcpy(x.lay, ls.data(), ls.size() * sizeof(NativeExpertLayout), cudaMemcpyHostToDevice) == cudaSuccess &&
+                     basalt::core::device_copy(x.lay, ls.data(), ls.size() * sizeof(NativeExpertLayout), cudaMemcpyHostToDevice) == cudaSuccess &&
                      cudaMalloc(&x.pscr, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == cudaSuccess &&
                      cudaMemset(x.pscr, 0, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == cudaSuccess &&
                      cudaMalloc((void**) &x.parr, 64) == cudaSuccess;
@@ -197,11 +246,7 @@ bool Verifier::dm_init(std::string& err) {
         w->n_expert = (int) g.n_expert; w->n_embd = (int) N; w->k = (int) K; w->src = warm_src_;
         w->bytes = lay.fmt[0].bytes;
         w->down_off = lay.fmt[0].down_off;
-        for (const auto& f : lay.fmt) {
-            w->bytes_l.push_back(f.bytes);
-            w->down_l.push_back(f.down_off);
-        }
-        w->logits.assign((size_t) kVerifyMaxT * g.n_expert, 0.0f);
+        w->logits.assign((size_t) kVerifyDmMaxRows * g.n_expert, 0.0f);
         d->warm = w;
     }
     // The staged share: on one card, a batch window's layer with enough CPU misses sends some of them to CUDA0, copied
@@ -209,8 +254,9 @@ bool Verifier::dm_init(std::string& err) {
     // is never staged; the addresses are read again before a batch window when the source's places moved (a swap).
     // The count staged for m misses balances the pool's time for the rest against the copy's, both reading host
     // memory at once.
-    bool stage = d->pdev < 0 && d->xp.empty() && lb_ == 0 && le_ == g.n_layers && hand_in_ == nullptr &&
-                 warm_src_ != nullptr && staging_ != nullptr && warm_src_->pcie_layer(0) && lay.fmt[0].bytes % 16 == 0;
+    // Disabled on 1-card batch windows (mirrors upstream 6137925e7): PCIe staging competes with the CPU pool for DRAM
+    // bandwidth with little overlap, slowing Flash-Next with RAM experts by 8-18% (#1248).
+    bool stage = false;
     for (int64_t l = 1; stage && l < g.n_layers; ++l) stage = lay.fmt[(size_t) l].bytes == lay.fmt[0].bytes;
     const int64_t blob = (int64_t) lay.fmt[0].bytes, stride = dec_moe_stage_stride(blob);
     const int stage_slots =
@@ -218,22 +264,15 @@ bool Verifier::dm_init(std::string& err) {
     if (stage && stage_slots >= 1) {
         // per layer: the pool's experts after its doorbell, the staged ones after the copy, their own launches and
         // the combine's wait for them
-        constexpr double kPoolBytesPerUs = 45e3, kLinkBytesPerUs = 18e3, kPoolFixUs = 15.0, kStageFixUs = 35.0;
-        const double cpu_us = (double) blob / kPoolBytesPerUs, link_us = (double) blob / kLinkBytesPerUs;
-        std::vector<int32_t> kt((size_t) kDmCap + 1, 0);
-        for (int m = 1; m <= kDmCap; ++m) {
-            double best = kPoolFixUs + m * cpu_us;
-            for (int k = 1; k <= std::min(m, stage_slots); ++k) {
-                const double t = std::max(kPoolFixUs + (m - k) * cpu_us, kStageFixUs + k * link_us);
-                if (t < best) { best = t; kt[(size_t) m] = k; }
-            }
-        }
+        const std::vector<int32_t> kt = staged_table(blob, stage_slots, link_gbps_);
+        d->stage_blob = blob;
+        d->stage_slots = stage_slots;
         int st_least = 0, st_greatest = 0;   // the copy's blocks go first as the FFN read's leave the SMs
         bool sok = cudaMalloc((void**) &d->stage_src, (size_t) LE * 8) == cudaSuccess &&
                    cudaMemset(d->stage_src, 0, (size_t) LE * 8) == cudaSuccess &&
                    cudaMallocHost((void**) &d->stage_host, (size_t) LE * 8) == cudaSuccess &&
                    cudaMalloc((void**) &d->stage_k, kt.size() * 4) == cudaSuccess &&
-                   cudaMemcpy(d->stage_k, kt.data(), kt.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+                   basalt::core::device_copy(d->stage_k, kt.data(), kt.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
                    cudaDeviceGetStreamPriorityRange(&st_least, &st_greatest) == cudaSuccess &&
                    cudaStreamCreateWithPriority(&d->st_s, cudaStreamNonBlocking, st_greatest) == cudaSuccess &&
                    cudaEventCreateWithFlags(&d->st_fork, cudaEventDisableTiming) == cudaSuccess &&
@@ -305,7 +344,7 @@ std::vector<std::string> Verifier::route_report() const {
     if (dm_ == nullptr || dm_->route_counts == nullptr) return {};
     const OnDevice on(device_);
     unsigned long long c[8] = {};
-    if (cudaMemcpy(c, dm_->route_counts, sizeof c, cudaMemcpyDeviceToHost) != cudaSuccess) {
+    if (basalt::core::device_copy(c, dm_->route_counts, sizeof c, cudaMemcpyDeviceToHost) != cudaSuccess) {
         cudaGetLastError();
         return {};
     }

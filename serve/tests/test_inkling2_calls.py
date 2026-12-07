@@ -1,4 +1,4 @@
-"""Inkling 2 tool calls that reach the reply in a form other than the one in the template (#540, #553): the native
+"""Inkling 2 tool calls that reach the reply in a form other than the one in the template: the native
 call with no name in its header, with no header, or in a block left open, and the call written as XML
 (`<invoke name=...><parameter name=...>`, bare or wrapped in `<tool_call><function_calls>`). Each is a call whole and
 streamed, in every chunking, through the OpenAI and Anthropic routes; text that only talks about the tags stays text."""
@@ -90,7 +90,17 @@ class Native(unittest.TestCase):
 
     def test_a_call_cut_off_inside_its_arguments_is_not_a_call(self):
         for reply in (HEADER + "edit_file" + TOOL_JSON + '{"name":"edit_file","args":{"path":"a', ENVELOPE[:-9]):
-            self.assertFalse([e for e in run(reply) if e.kind == "tool_call"], reply)
+            for stream in (True, False):
+                evs = run(reply, stream_tools=stream)
+                self.assertFalse([e for e in evs if e.kind == "tool_call"], (reply, stream))
+                if not stream:
+                    self.assertFalse([e for e in evs if e.kind in ("tool_start", "tool_args")], reply)
+                    self.assertFalse([e for e in evs if e.kind == "content" and TOOL_JSON in e.text], reply)
+
+    def test_name_state_handles_end_and_header_before_later_tool_json(self):
+        call_block = HEADER + "edit_file" + ENVELOPE + END
+        for reply in (HEADER + "Plain text." + END + call_block, HEADER + "Plain text." + call_block):
+            self.agree(reply, [("content", "Plain text."), ("args", ARGS_TEXT), CALL])
 
 
 class Xml(unittest.TestCase):
@@ -176,6 +186,74 @@ class Xml(unittest.TestCase):
             self.assertEqual([g for g in merged(run(reply, width)) if g[0] != "args"],
                              [CALL, ("call", "edit_file", {"path": "z"})], width)
 
+    def test_prose_xml_openers_do_not_stall_streaming_without_gt(self):
+        # prose containing <tool_call>, <function_calls> or <invoke name=...> must flush during feed(), not wait for '>'
+        for opener, follow in (("<tool_call>", " tags in prose without angle brackets"),
+                               ("<function_calls>", " in prose without angle brackets"),
+                               ('<invoke name="edit_file">', " is how you invoke it")):
+            p = Inkling2Parser(tools=TOOLS)
+            got = ""
+            got += "".join(e.text for e in p.feed(HEADER + TEXT + "Use " + opener) if e.kind == "content")
+            for ch in follow:
+                got += "".join(e.text for e in p.feed(ch) if e.kind == "content")
+            self.assertEqual(got, "Use " + opener + follow, opener)
+
+    def test_zero_arg_xml_call_and_trailing_prose_without_gt(self):
+        body = '<invoke name="edit_file"></invoke>'
+        for width in WIDTHS:
+            got = [g for g in merged(run(self.blocks(body), width)) if g[0] != "args"]
+            self.assertEqual(got, [("call", "edit_file", {})], width)
+        # trailing prose with no '>' after </invoke> flushes the call and text during feed()
+        p = Inkling2Parser(tools=TOOLS)
+        evs = p.feed(HEADER + TEXT + body)
+        evs += p.feed(" Done now.")
+        self.assertEqual([(e.kind, e.call.name if e.call else e.text) for e in evs if e.kind in ("tool_call", "content")],
+                         [("tool_call", "edit_file"), ("content", "Done now.")])
+
+
+class JsonText(unittest.TestCase):
+    """The call written as text in the answer when the model does not open a call block (#577): a JSON object holding
+    the name and the arguments (bare or in a <tool_call> wrapper), and the <functions.edit_file> XML form. An object
+    that names no declared tool, or carries only parameters, stays text."""
+
+    def body(self, key="arguments"):
+        return json.dumps({"name": "edit_file", key: ARGS}, separators=(",", ":"))
+
+    def test_a_json_call_is_a_call_whole_and_streamed(self):
+        for key in ("arguments", "args"):
+            body = self.body(key)
+            for reply, want in ((body, [CALL]), ("<tool_call>\n" + body + "\n</tool_call>", [CALL]),
+                                ("On it.\n\n" + body, [("content", "On it."), CALL])):
+                for width in WIDTHS:
+                    for stream in (True, False):
+                        got = [g for g in merged(run(reply, width, TOOLS, stream)) if g[0] != "args"]
+                        self.assertEqual(got, want, (key, reply, width, stream))
+
+    def test_a_json_call_inside_the_answer_block(self):
+        body = self.body()
+        for width in WIDTHS:
+            got = [g for g in merged(run(HEADER + TEXT + body + END, width)) if g[0] != "args"]
+            self.assertEqual(got, [CALL], width)
+
+    def test_the_functions_dot_form(self):
+        body = "<functions.edit_file>" + "".join(
+            f'<parameter name="{k}" string="true">{v}</parameter>' for k, v in ARGS.items()) + "</functions.edit_file>"
+        for width in WIDTHS:
+            for stream in (True, False):
+                got = [g for g in merged(run(body, width, TOOLS, stream)) if g[0] != "args"]
+                self.assertEqual(got, [CALL], (width, stream))
+
+    def test_an_object_that_is_not_a_call_stays_text(self):
+        for text in (self.body("args").replace('"edit_file"', '"other_tool"'),
+                     json.dumps(ARGS, separators=(",", ":")),
+                     'The args are {"path": "a"} so we go.'):
+            for width in WIDTHS:
+                self.assertEqual(merged(run(text, width)), [("content", text)], (text, width))
+
+    def test_a_json_call_cut_off_is_text(self):
+        text = '{"name":"edit_file","arguments":{"path":"a'
+        self.assertEqual(merged(run(text)), [("content", text)])
+
 
 class Routes(unittest.TestCase):
     """The same replies through the server: OpenAI and Anthropic, whole and streamed."""
@@ -245,6 +323,17 @@ class Routes(unittest.TestCase):
                         self.assertEqual(calls, [("edit_file", ARGS)])
                         self.assertEqual(text.strip(), "")
 
+    def test_the_pack_reply_that_wrote_the_call_as_json(self):
+        """Inkling-2-Mini-NVFP4-MX8, #577 probe at temperature 1.0: the reply recorded before the fix, which came back
+        as `content` with no `tool_calls`."""
+        reply = (HEADER + TEXT + "<tool_call>\n" + json.dumps({"name": "edit_file", "arguments": ARGS},
+                                                             separators=(",", ":")) + "\n</tool_call>" + END)
+        for route, read in ((self.OPENAI, self.openai), (self.ANTHROPIC, self.anthropic)):
+            for stream in (False, True):
+                with self.subTest(route=route[0], stream=stream):
+                    text, calls = read(self.ask(reply, route, stream), stream)
+                    self.assertEqual((text, calls), ("", [("edit_file", ARGS)]))
+
     def test_a_mention_is_content_on_both_routes(self):
         talk = "Use <invoke name=\"edit_file\"> for that, inside <tool_call> tags."
         for route, read in ((self.OPENAI, self.openai), (self.ANTHROPIC, self.anthropic)):
@@ -252,6 +341,133 @@ class Routes(unittest.TestCase):
                 with self.subTest(route=route[0], stream=stream):
                     text, calls = read(self.ask(HEADER + TEXT + talk + END, route, stream), stream)
                     self.assertEqual((text, calls), (talk, []))
+
+    def test_non_streaming_truncated_native_call_does_not_leak(self):
+        for script in (HEADER + "edit_file" + ENVELOPE + END, HEADER + ENVELOPE + END):
+            tok = service().tok
+            cut = len(tok.encode(script[:script.index("old_string")], parse_special=True))
+            for path, extra in (self.OPENAI, self.ANTHROPIC):
+                svc = service(script)
+                svc.answer_room = 0     # no thinking budget: MockEngine replays from token 0 on a second pass
+                httpd = serve(svc, port=0)
+                body = dict(extra, model="ink", stream=False, max_tokens=cut,
+                            messages=[{"role": "user", "content": "edit it"}])
+                try:
+                    req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}{path}",
+                                                 data=json.dumps(body).encode(),
+                                                 headers={"Content-Type": "application/json", "anthropic-version": "2023-06-01"})
+                    with urllib.request.urlopen(req, timeout=30) as r:
+                        res = json.loads(r.read().decode())
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+                if path == "/v1/chat/completions":
+                    self.assertEqual(res["choices"][0]["finish_reason"], "length", script)
+                    self.assertNotIn("tool_calls", res["choices"][0]["message"], script)
+                else:
+                    self.assertEqual(res["stop_reason"], "max_tokens", script)
+                    self.assertEqual([b for b in res["content"] if b["type"] == "tool_use"], [], script)
+
+
+
+class NoneChoice(unittest.TestCase):
+    """tool_choice "none" offers no tools, so the reply has no calls: a native call the model writes anyway is text,
+    shown whole and in the order written, with no call event of any kind, whole and streamed. The thinking stays
+    reasoning, and a reply that is cut off or empty shows as such. Under "auto" the same reply is the call."""
+
+    TOOL = {"type": "function", "function": {"name": "read_file", "description": "Read a file from the workspace",
+                                             "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}
+    THOUGHT = "I should look at the file first."
+    CALL = HEADER + "read_file" + TOOL_JSON + '{"name":"read_file","args":{"path":"src/app.py"}}' + END
+    BARE = HEADER + TOOL_JSON + '{"name":"read_file","args":{"path":"src/app.py"}}' + END
+    TEXT_OF = "read_file" + TOOL_JSON + '{"name":"read_file","args":{"path":"src/app.py"}}'
+
+    def ask(self, script, stream, max_tokens=900, **extra):
+        """(reply: content, reasoning, calls, finish and every tool_calls delta, the prompt the engine read)."""
+        svc = service(script)
+        svc.answer_room = 0     # no thinking budget: a thinking request's first pass would stop at it (MockEngine replays)
+        httpd = serve(svc, port=0)
+        body = dict(model="ink", stream=stream, max_tokens=max_tokens, tools=[self.TOOL],
+                    messages=[{"role": "user", "content": "what is in src/app.py?"}], **extra)
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions",
+                                         data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                raw = r.read().decode()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+        prompt = svc.tok.decode(svc.engine.requests[0][0])
+        if not stream:
+            choice = json.loads(raw)["choices"][0]
+            m = choice["message"]
+            calls = [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in m.get("tool_calls") or []]
+            return dict(content=m.get("content"), reasoning=m.get("reasoning_content") or "", calls=calls,
+                        finish=choice["finish_reason"], deltas=len(m.get("tool_calls") or [])), prompt
+        content, reasoning, names, args, deltas, finish = "", "", {}, {}, 0, None
+        for line in raw.splitlines():
+            if not line.startswith("data: {"):
+                continue
+            c = json.loads(line[6:])["choices"][0]
+            content += c["delta"].get("content") or ""
+            reasoning += c["delta"].get("reasoning_content") or ""
+            for tc in c["delta"].get("tool_calls") or []:
+                deltas += 1
+                names.setdefault(tc["index"], tc.get("function", {}).get("name"))
+                args[tc["index"]] = args.get(tc["index"], "") + (tc.get("function", {}).get("arguments") or "")
+            finish = c["finish_reason"] or finish
+        calls = [(names[i], json.loads(args[i])) for i in sorted(names)]
+        return dict(content=content or None, reasoning=reasoning, calls=calls, finish=finish, deltas=deltas), prompt
+
+    def test_a_native_call_under_none_is_text(self):
+        for name, call in (("named", self.CALL), ("headerless", self.BARE)):
+            script = HEADER + THINK + self.THOUGHT + END + call
+            text = self.TEXT_OF if name == "named" else self.TEXT_OF[len("read_file"):]
+            for choice in ("none", {"type": "none"}):
+                for stream in (False, True):
+                    with self.subTest(form=name, choice=choice, stream=stream):
+                        got, prompt = self.ask(script, stream, tool_choice=choice)
+                        self.assertNotIn("Read a file from the workspace", prompt)     # no tools offered
+                        self.assertEqual(got, dict(content=text, reasoning=self.THOUGHT, calls=[], finish="stop",
+                                                   deltas=0))
+
+    def test_text_and_the_call_under_none_keep_their_order(self):
+        script = HEADER + THINK + self.THOUGHT + END + HEADER + TEXT + "Let me read it." + END + self.CALL
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                got, _ = self.ask(script, stream, tool_choice="none")
+                self.assertEqual(got, dict(content="Let me read it." + self.TEXT_OF, reasoning=self.THOUGHT, calls=[],
+                                           finish="stop", deltas=0))
+
+    def test_the_same_reply_under_auto_is_the_call(self):
+        script = HEADER + THINK + self.THOUGHT + END + self.CALL
+        for choice in ("auto", None):
+            for stream in (False, True):
+                with self.subTest(choice=choice, stream=stream):
+                    extra = {} if choice is None else {"tool_choice": choice}
+                    got, prompt = self.ask(script, stream, **extra)
+                    self.assertIn("Read a file from the workspace", prompt)
+                    self.assertEqual({k: got[k] for k in ("content", "reasoning", "calls", "finish")},
+                                     dict(content=None, reasoning=self.THOUGHT, calls=[("read_file", {"path": "src/app.py"})],
+                                          finish="tool_calls"))
+
+    def test_a_call_cut_off_under_none_shows_as_cut_off_text(self):
+        tok = service().tok
+        script = HEADER + THINK + self.THOUGHT + END + self.CALL
+        cut = script.index('"src/app')                  # the output ends inside the arguments
+        n = len(tok.encode(script[:cut], parse_special=True))
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                got, _ = self.ask(script, stream, max_tokens=n, tool_choice="none")
+                self.assertEqual(got, dict(content=self.TEXT_OF[:self.TEXT_OF.index('"src/app')], reasoning=self.THOUGHT,
+                                           calls=[], finish="length", deltas=0))
+
+    def test_an_empty_answer_under_none_is_empty(self):
+        script = HEADER + THINK + self.THOUGHT + END
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                got, _ = self.ask(script, stream, tool_choice="none")
+                self.assertEqual(got, dict(content=None, reasoning=self.THOUGHT, calls=[], finish="stop", deltas=0))
 
 
 if __name__ == "__main__":

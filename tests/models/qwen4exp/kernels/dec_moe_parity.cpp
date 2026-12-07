@@ -2,8 +2,12 @@
 //
 //     build/dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N]
 //     build/dec_moe_parity --nvfp4 [--bench | --stress N]   (synthetic NVFP4 experts with their scale tail, no GGUF)
+//     build/dec_moe_parity --a3b [--bench]       (the same NVFP4 experts at Qwen4-35B-A3B's widths: 2048 wide, 512-wide
+//                                                 experts, 256 experts top-8, windows of 1..16 rows; CUDA0's tail only,
+//                                                 the peer and VRAM kernels being built for 640-wide experts)
 //     build/dec_moe_parity --kq [--bench]        (synthetic Q4_K / Q5_K / Q6_K gate/up with Q5_1 / Q8_0 down, and
-//                                                 IQ2_XXS / IQ2_S / IQ3_XXS / IQ4_XS gate/up with Q5_0 down, no GGUF)
+//                                                 IQ2_XXS / IQ2_S / IQ3_XXS / IQ4_XS gate/up with Q5_0 down, and
+//                                                 IQ2_S / IQ3_XXS / IQ3_S gate/up with Q5_1 down, no GGUF)
 //
 // Per layer (default: one of each gate/up + down format pair):
 //   peer math   the persistent kernel's work items (dec_moe_peer_math_test) vs native_expert_grouped, every card
@@ -16,10 +20,12 @@
 //   staged      (no peers) the share of CPU misses copied from host RAM into staging: the route's, the ring's, the
 //               glue's and the stage kernel's kinds vs a CPU reference of the split, the staged lists and bytes, and the
 //               tail against the same window with those experts resident in VRAM
-// All bitwise.  --bench adds: the VRAM share's grouped call (us, GB/s of expert bytes), and per ring on CUDA0 the
-// route + wait with and without peer entries, alone and behind the VRAM call (what CUDA0 waits for the peer), and the
-// staged share's copy (us, GB/s over the link).
+// All bitwise. The mixed i-quant / Q5_1 pairs also check group width and a dequantized CPU reference.
+// --bench adds: the VRAM share's grouped call (us, GB/s of expert bytes), and per ring on CUDA0 the route + wait
+// with and without peer entries, alone and behind the VRAM call (what CUDA0 waits for the peer), and the staged
+// share's copy (us, GB/s over the link).
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/ggml/ggml.h"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -48,7 +54,7 @@ namespace K = basalt::kernels;
 namespace {
 
 int g_fail = 0;
-constexpr int64_t H = 2560, FF = 640, NE = 512, KK = 10, MT = 8;
+int64_t H = 2560, FF = 640, NE = 512, KK = 10, MT = 8;   // --a3b: 2048, 512, 256, 8, 16
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
@@ -174,6 +180,56 @@ struct Groups {   // a grouped call's lists on one device
         ck(cudaMemcpy(d_tok, tok.data(), tok.size() * 4, cudaMemcpyHostToDevice), "up");
     }
 };
+
+// Compare the persistent kernel against a double-precision expert on the same encoded weights and q8_1 input.
+void check_iq_q5_reference(const K::NativeExpertLayout& layout, const std::vector<uint8_t>& blobs,
+                           const std::vector<uint8_t>& xq, const Groups& groups, const std::vector<float>& got,
+                           int layer, const uint8_t* device_blobs) {
+    const auto* gate_type = ggml_get_type_traits((ggml_type) layout.gu_type);
+    const auto* down_type = ggml_get_type_traits((ggml_type) layout.d_type);
+    std::vector<float> row(H);
+    auto dot = [&](const ggml_type_traits* type, const uint8_t* weights, const double* activation, int64_t count) {
+        type->to_float(weights, row.data(), count);
+        double sum = 0;
+        for (int64_t i = 0; i < count; ++i) sum += (double) row[i] * activation[i];
+        return sum;
+    };
+    double max_abs = 0, max_rel = 0;
+    bool finite = true;
+    for (size_t group = 0; group < groups.ptr.size(); ++group) {
+        const uint8_t* blob = blobs.data() + (groups.ptr[group] - reinterpret_cast<uintptr_t>(device_blobs));
+        const int entry = groups.start[group];
+        const uint8_t* encoded = xq.data() + (size_t) groups.tok[entry] * (H / 32 * 36);
+        std::vector<double> activation(H), hidden(FF);
+        for (int64_t block = 0; block < H / 32; ++block) {
+            ggml_fp16_t scale;
+            std::memcpy(&scale, encoded + block * 36, sizeof scale);
+            const double d = ggml_fp16_to_fp32(scale);
+            for (int i = 0; i < 32; ++i) activation[block * 32 + i] = d * (int8_t) encoded[block * 36 + 4 + i];
+        }
+        for (int64_t i = 0; i < FF; ++i) {
+            const double gate = dot(gate_type, blob + i * layout.gu_row, activation.data(), H);
+            const double up = dot(gate_type, blob + layout.up_off + i * layout.up_row, activation.data(), H);
+            hidden[i] = gate / (1.0 + std::exp(-gate)) * up;
+        }
+        double row_error = 0, row_peak = 0;
+        for (int64_t i = 0; i < H; ++i) {
+            const double ref = dot(down_type, blob + layout.down_off + i * layout.d_row, hidden.data(), FF);
+            const double error = std::fabs(got[(size_t) groups.dst[entry] * H + i] - ref);
+            finite = finite && std::isfinite(error);
+            row_error = std::max(row_error, error);
+            row_peak = std::max(row_peak, std::fabs(ref));
+        }
+        finite = finite && row_peak > 0;
+        max_abs = std::max(max_abs, row_error);
+        if (row_peak > 0) max_rel = std::max(max_rel, row_error / row_peak);
+    }
+    // The device quantizes the SwiGLU result for the down projection; the reference retains it in double.
+    const bool ok = finite && max_rel < 3e-2;
+    std::printf("  peer math vs CPU double layer %2d: max abs %.3e, worst row rel %.3e %s\n",
+                layer, max_abs, max_rel, ok ? "ok" : "FAIL");
+    if (!ok) ++g_fail;
+}
 
 double time_us(cudaStream_t s, int iters, const std::function<void()>& f) {
     cudaEvent_t e0, e1;
@@ -509,7 +565,8 @@ int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc < 2) {
         std::fprintf(stderr, "usage: dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N [--stress-dup] [--stress-torn] "
-                     "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--bench | --stress N]\n       dec_moe_parity --kq [--bench]\n");
+                     "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--bench | --stress N]\n       dec_moe_parity --a3b [--bench]\n"
+                     "       dec_moe_parity --kq [--bench]\n");
         return 2;
     }
     bool bench = false;
@@ -529,7 +586,9 @@ int main(int argc, char** argv) {
         std::string t;
         while (std::getline(ss, t, ',')) layers.push_back(std::atoi(t.c_str()));
     }
-    const bool nvfp4 = std::strcmp(argv[1], "--nvfp4") == 0, kq = std::strcmp(argv[1], "--kq") == 0;
+    const bool a3b = std::strcmp(argv[1], "--a3b") == 0;
+    const bool nvfp4 = a3b || std::strcmp(argv[1], "--nvfp4") == 0, kq = std::strcmp(argv[1], "--kq") == 0;
+    if (a3b) { H = 2048; FF = 512; NE = 256; KK = 8; MT = K::kDmCap / 8; stress_n = 0; }
     const bool synth = nvfp4 || kq;
     std::unique_ptr<basalt::GgufFile> gguf_p;
     if (!synth) gguf_p = std::make_unique<basalt::GgufFile>(argv[1]);
@@ -545,7 +604,8 @@ int main(int argc, char** argv) {
         fmt[0] = {12, 7}; fmt[1] = {12, 8}; fmt[2] = {13, 8}; fmt[3] = {8, 8}; fmt[4] = {14, 8};
         fmt[5] = {16, 6}; fmt[6] = {22, 6}; fmt[7] = {18, 6}; fmt[8] = {23, 6};
         fmt[9] = {21, 8}; fmt[10] = {23, 8};
-        auto_layers = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}; stress_n = 0;
+        fmt[11] = {22, 7}; fmt[12] = {18, 7}; fmt[13] = {21, 7};
+        auto_layers = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}; stress_n = 0;
     }
     for (int l = 0; !synth && l < 64; ++l) {
         const basalt::GgufFile& gguf = *gguf_p;
@@ -581,9 +641,13 @@ int main(int argc, char** argv) {
         if (l < 0 || l >= 64 || fmt[l].first < 0) { std::printf("layer %d: no experts\n", l); ++g_fail; continue; }
         const int gt = fmt[l].first, dt = fmt[l].second;
         const auto L = K::native_expert_layout(gt, dt, H, FF);
-        std::printf("layer %d: gate/up type %d, down type %d, %.2f MB per expert, formats %s\n", l, gt, dt,
-                    L.bytes / 1e6, K::dec_moe_formats_ok(gt, dt, H, FF) ? "covered" : "NOT COVERED");
-        if (!K::dec_moe_formats_ok(gt, dt, H, FF)) { ++g_fail; continue; }
+        // the peer and VRAM kernels: one expert width; CUDA0's tail (route, grouped, combine, staged): any the grouped
+        // kernels take
+        const bool peer_ok = K::dec_moe_formats_ok(gt, dt, H, FF), tail_ok = K::dec_moe_formats_ok(gt, dt, H, FF, -1, false);
+        std::printf("layer %d: gate/up type %d, down type %d, %lld wide, %lld-wide experts, %.2f MB per expert, formats %s\n",
+                    l, gt, dt, (long long) H, (long long) FF, L.bytes / 1e6,
+                    peer_ok ? "covered" : tail_ok ? "covered on CUDA0 (no peer kernel)" : "NOT COVERED");
+        if (!tail_ok || (!a3b && !peer_ok)) { ++g_fail; continue; }
         // NX distinct experts' blobs; expert id e uses blob e % NX
         constexpr int NX = 48;
         std::vector<uint8_t> blobs = nvfp4 ? nvfp4_blobs(L, NX, rng) : kq ? kq_blobs(L, NX, rng)
@@ -627,7 +691,8 @@ int main(int argc, char** argv) {
         ck(cudaSetDevice(0), "dev0");
 
         // ---- peer math: groups of 1..8 entries, scattered destinations
-        for (int d = 0; d < (two ? 2 : 1); ++d) {
+        if (!peer_ok) std::printf("  peer math, fused VRAM, two-card window: skipped (their kernels are built for 640-wide experts)\n");
+        for (int d = 0; peer_ok && d < (two ? 2 : 1); ++d) {
             ck(cudaSetDevice(d), "dev");
             Groups G;
             const int sizes[] = {1, 2, 3, 4, 5, 6, 7, 8, 1, 2};
@@ -657,10 +722,35 @@ int main(int argc, char** argv) {
             ck(cudaStreamSynchronize(s), "peer math");
             const auto a = down(dv[d].out, (size_t) K::kDmCap * H), b = down(dv[d].out2, (size_t) K::kDmCap * H);
             report(d ? "peer math (device 1)" : "peer math (device 0)", l, ndiff_rows(a, b, rows), rows.size() * H);
+            if (d == 0 && kq && dt == GGML_TYPE_Q5_1 &&
+                (gt == GGML_TYPE_IQ2_S || gt == GGML_TYPE_IQ3_XXS || gt == GGML_TYPE_IQ3_S)) {
+                const auto xq = down(static_cast<const uint8_t*>(dv[d].xq), (size_t) MT * H / 32 * 36);
+                check_iq_q5_reference(L, blobs, xq, G, b, l, dv[d].blob);
+
+                // Compute the same entries as singleton groups, preserving their activations and destinations.
+                std::vector<unsigned long long> singleton_ptrs(e);
+                std::vector<int32_t> singleton_starts(e + 1);
+                for (size_t group = 0; group < G.ptr.size(); ++group) {
+                    for (int i = G.start[group]; i < G.start[group + 1]; ++i) {
+                        singleton_ptrs[i] = G.ptr[group];
+                        singleton_starts[i] = i;
+                    }
+                }
+                singleton_starts[e] = e;
+                ck(cudaMemcpy(G.d_ptr, singleton_ptrs.data(), singleton_ptrs.size() * sizeof(singleton_ptrs[0]),
+                              cudaMemcpyHostToDevice), "singleton pointers");
+                ck(cudaMemcpy(G.d_start, singleton_starts.data(), singleton_starts.size() * sizeof(singleton_starts[0]),
+                              cudaMemcpyHostToDevice), "singleton starts");
+                ck(cudaMemsetAsync(dv[d].out2, 0xff, (size_t) K::kDmCap * H * 4, s), "memset");
+                K::dec_moe_peer_math_test(L, G.d_ptr, G.d_start, e, G.d_tok, G.d_dst, dv[d].xq, dv[d].scr2, dv[d].out2, s);
+                ck(cudaStreamSynchronize(s), "singleton peer math");
+                const auto singleton = down(dv[d].out2, (size_t) K::kDmCap * H);
+                report("peer math (alone vs group)", l, ndiff_rows(b, singleton, rows), rows.size() * H);
+            }
         }
         ck(cudaSetDevice(0), "dev0");
 
-        // ---- route + tail on CUDA0, T = 1, 3, 8
+        // ---- route + tail on CUDA0, T = 1, 3, 8 (--a3b: up to the 16 rows of top-8 the tables hold)
         int32_t* d_res0 = dmal<int32_t>(NE);
         int32_t* d_res1 = dmal<int32_t>(NE);
         std::vector<int32_t> res0(NE), res1(NE);
@@ -669,6 +759,7 @@ int main(int argc, char** argv) {
             res0[e] = r < 6 ? e % NX : -1;            // the slot = the blob
             res1[e] = r == 6 ? e % NX : -1;
         }
+        if (a3b) { res0[7] = 7 % NX; res1[7] = -1; }   // the expert every token routes to is CUDA0's
         ck(cudaMemcpy(d_res0, res0.data(), NE * 4, cudaMemcpyHostToDevice), "res");
         ck(cudaMemcpy(d_res1, res1.data(), NE * 4, cudaMemcpyHostToDevice), "res");
         K::DmPlan* d_plan = dmal<K::DmPlan>(1);
@@ -692,7 +783,8 @@ int main(int argc, char** argv) {
         float* h_peer = hmap<float>((size_t) K::kDmCap * H);
         float* h_ymiss = hmap<float>((size_t) K::kDmCap * H);
         const size_t xq_stride = (size_t) MT * H / 32 * 36;
-        for (int T : {1, 3, 8}) {
+        const std::vector<int> Ts = a3b ? std::vector<int>{1, 3, 8, 9, 12, 16} : std::vector<int>{1, 3, 8};
+        for (int T : Ts) {
             const int n = T * (int) KK;
             std::vector<int32_t> ids(n);
             for (int t = 0; t < T; ++t) {
@@ -701,6 +793,8 @@ int main(int argc, char** argv) {
                     const int e = (int) (rng() % 64);   // a small pool: tokens share experts
                     if (std::find(pick.begin(), pick.end(), e) == pick.end()) pick.push_back(e);
                 }
+                // --a3b: every token routes to expert 7 too, so a window of 16 rows makes a group of 16 entries
+                if (a3b && std::find(pick.begin(), pick.end(), 7) == pick.end()) pick[(size_t) (t % KK)] = 7;
                 for (int j = 0; j < KK; ++j) ids[t * KK + j] = pick[j];
             }
             std::vector<float> w(n), sh((size_t) T * H), cpu((size_t) n * H), peer((size_t) n * H);
@@ -861,8 +955,14 @@ int main(int argc, char** argv) {
                                    h_words + 32, h_words + 48, d_seen);
                 if (late) {   // the peer's rows land, then the pool's word
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                    for (int i = 0; i < n; ++i)
-                        if (kind[i] == 2) std::memcpy(h_peer + (size_t) i * H, peer.data() + (size_t) i * H, H * 4);
+                    // Write each word once in order: glibc memcpy can issue overlapping 64-byte vector stores
+                    // that overwrite the tag word the combine kernel already restored for that line.
+                    for (int i = 0; i < n; ++i) {
+                        if (kind[i] != 2) continue;
+                        auto* dst = reinterpret_cast<volatile uint32_t*>(h_peer + (size_t) i * H);
+                        const auto* src = reinterpret_cast<const uint32_t*>(peer.data() + (size_t) i * H);
+                        for (int c = 0; c < (int) H; ++c) dst[c] = src[c];
+                    }
                     std::atomic_thread_fence(std::memory_order_seq_cst);
                     *(volatile uint32_t*) (h_words + 32) = 6u;
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -870,21 +970,25 @@ int main(int argc, char** argv) {
                 }
                 ck(cudaStreamSynchronize(s0), "combine, own wait");
                 const auto c4 = down(d_bo4, (size_t) T * H);
-                size_t nd4 = 0;
-                for (size_t i = 0; i < a.size(); ++i) nd4 += std::memcmp(&a[i], &c4[i], 4) != 0;
+                size_t out_diff = 0, tag_diff = 0;
+                for (size_t i = 0; i < a.size(); ++i) out_diff += std::memcmp(&a[i], &c4[i], 4) != 0;
                 unsigned seen = 0;
                 ck(cudaMemcpy(&seen, d_seen, 4, cudaMemcpyDeviceToHost), "seen");
-                nd4 += seen != 6u;
+                const size_t seen_diff = seen != 6u;
                 for (int i = 0; i < n; ++i) {
                     if (kind[i] != 2) continue;
                     float* r = h_peer + (size_t) i * H;
                     for (int c = 0; c < (int) H; ++c) {
                         uint32_t u;
                         std::memcpy(&u, r + c, 4);
-                        nd4 += u != tagw;
+                        tag_diff += u != tagw;
                     }
                     std::memcpy(r, peer.data() + (size_t) i * H, H * 4);   // for the cases below
                 }
+                const size_t nd4 = out_diff + seen_diff + tag_diff;
+                if (nd4)
+                    std::printf("    detail: out=%zu seen=%u (want 6) tags_not_restored=%zu\n",
+                                out_diff, seen, tag_diff);
                 std::snprintf(what, sizeof what, "combine, own wait%s T=%d", late ? " (landing late)" : "", T);
                 report(what, l, nd4, a.size());
                 if (bench && !late) {   // one launch at a time: each puts back the tag words the next would wait on
@@ -1480,7 +1584,7 @@ int main(int argc, char** argv) {
             }
 
             // the fused VRAM call vs native_expert_grouped (d_parts2 holds the grouped rows)
-            {
+            if (peer_ok) {
                 float* d_p3 = dmal<float>((size_t) K::kDmCap * H);
                 ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
                 K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_p3, d_vsync, s0);
@@ -1503,7 +1607,7 @@ int main(int argc, char** argv) {
                 }
                 cudaFree(d_p3);
             }
-            if (bench && T == 3) {
+            if (bench && T == 3 && peer_ok) {
                 // eight copies of the blobs (past the L2), the route kernel pointing each call at the next one
                 uint8_t* big = dmal<uint8_t>(8 * blobs.size());
                 for (int c = 0; c < 8; ++c)
@@ -1551,7 +1655,7 @@ int main(int argc, char** argv) {
         }
 
         // ---- the window on two cards
-        if (two) {
+        if (two && peer_ok) {
             ck(cudaSetDevice(1), "dev1");
             std::vector<unsigned long long> ptab((size_t) 64 * NE, 0ull);
             for (int e = 0; e < NE; ++e)

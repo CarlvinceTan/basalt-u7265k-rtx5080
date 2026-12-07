@@ -13,8 +13,8 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 
-#include <immintrin.h>
 
+#include <immintrin.h>
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -48,7 +48,7 @@ std::vector<uint8_t> make_arena(const cpu::NativeFmt& f, size_t n) {
         const uint64_t v = rnd();
         std::memcpy(a.data() + o, &v, 8);
     }
-    const uint16_t d = (uint16_t) _cvtss_sh(0.01f, 0), m = (uint16_t) _cvtss_sh(-0.05f, 0);
+    const uint16_t d = (uint16_t) ggml_fp32_to_fp16(0.01f), m = (uint16_t) ggml_fp32_to_fp16(-0.05f);
     const size_t gu_blk = ggml_type_size((ggml_type) f.gu_type), d_blk = ggml_type_size((ggml_type) f.d_type);
     for (size_t e = 0; e < n; ++e) {
         uint8_t* b = a.data() + e * f.bytes;
