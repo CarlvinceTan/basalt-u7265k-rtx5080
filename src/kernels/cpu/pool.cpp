@@ -15,6 +15,10 @@
 
 #include <cstdio>
 #include <cstdlib>
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
 #include "basalt/log.hpp"
 
 namespace basalt::kernels::cpu {
@@ -122,6 +126,7 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     basalt::core::diag_pool_fn().store(&diag_active_pool);
     split_multi_.resize((size_t) kMaxSplitMulti);
     fused_.reset(new FusedExpert[(size_t) kMaxSplitMulti]);
+    if (const char* e = std::getenv("BASALT_POOL_TASKS")) tasks_ = std::atoi(e);
     threads_.reserve((size_t) n_);
     for (int i = 0; i < n_; ++i) {
         threads_.emplace_back([this, i] { worker(i); });
@@ -153,6 +158,20 @@ void ExpertPool::publish() {
 
 void ExpertPool::worker(int id) {
     uint32_t seen = 0;
+#if defined(__linux__)
+    static const bool pin = [] { const char* e = std::getenv("BASALT_PIN"); return e && e[0] == '1'; }();
+    if (pin && id < (int) topo_.worker_cores.size()) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(topo_.worker_cores[(size_t) id], &set);
+        if (pthread_setaffinity_np(pthread_self(), sizeof set, &set) != 0)
+            basalt::log::warn("basalt pool", "worker %d: could not pin to CPU %d", id, topo_.worker_cores[(size_t) id]);
+    }
+#endif
+    static const std::chrono::microseconds spin_yield = [] {
+        const char* e = std::getenv("BASALT_SPIN_US");
+        return e ? std::chrono::microseconds(std::atoi(e)) : kYieldEvery;
+    }();
     // ARRIVE at the park before the first wait, so `parked_ == n_` is true from construction: a
     // `set_active_workers` before the first batch waits for `parked_ == n_` and would otherwise never return.
     parked_.fetch_add(1, std::memory_order_acq_rel);
@@ -169,7 +188,7 @@ void ExpertPool::worker(int id) {
         // Once every `kYieldEvery` the worker yields its core, and after `kSpinBeforeSleep` with no work it sleeps.
         // The clock is read once every 64 checks.
         const auto parked_at = std::chrono::steady_clock::now();
-        auto yield_at = parked_at + kYieldEvery;
+        auto yield_at = parked_at + spin_yield;
         uint32_t spins = 0;
         while (epoch_.load(std::memory_order_acquire) == seen) {
             if (stop_.load(std::memory_order_relaxed)) return;
@@ -632,7 +651,8 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     mjobs_ = jobs;
     nfmt_ = &f;
     const int threads = active_.load(std::memory_order_relaxed) + 1;
-    const int tpt = cpu_avx512_ok() ? kTasksPerThread : kTasksPerThreadAvx2;
+    const bool sized = tasks_ < 0 && topo_.is_hybrid && !cpu_avx512_ok();
+    const int tpt = tasks_ > 0 ? tasks_ : sized ? kTasksPerThreadHybrid : cpu_avx512_ok() ? kTasksPerThread : kTasksPerThreadAvx2;
     // One batch for the whole layer: an expert's down rows start once its own gate/up rows are done and quantized,
     // so there is no barrier between the three steps and the cores' speed differences cost one tail, not two.
     // The share of tasks follows the share of bytes of the two projections.
@@ -641,6 +661,14 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     fused_tail_ = threads;
     fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(tpt * threads * gu_share / nb)));
     fused_d_parts_ = (std::min)((int) f.n_embd, (std::max)(1, (int) std::lround(tpt * threads * (1.0 - gu_share) / nb)));
+    if (sized) {
+        auto bound = [](int parts, size_t bytes, int rows) {
+            const int lo = (int) ((bytes + kTaskBytesMax - 1) / kTaskBytesMax), hi = (std::max)(1, (int) (bytes / kTaskBytesMin));
+            return (std::min)(rows, (std::max)(1, (std::min)((std::max)(parts, lo), hi)));
+        };
+        fused_gu_parts_ = bound(fused_gu_parts_, f.down_off, (int) f.n_ff);
+        fused_d_parts_ = bound(fused_d_parts_, f.d_row * (size_t) f.n_embd, (int) f.n_embd);
+    }
     if (exl3_supported(f.gu_type)) {
         fused_gu_parts_ = (std::min)(fused_gu_parts_, (std::max)(1, (int) f.n_ff / 16));
         fused_d_parts_ = (std::min)(fused_d_parts_, (std::max)(1, (int) f.n_embd / kExl3Had));

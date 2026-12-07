@@ -277,7 +277,14 @@ uint64_t ram_padded(uint64_t bytes) {
 uint8_t* alloc_ram(uint64_t bytes, bool huge) {
     const uint64_t padded = ram_padded(bytes);
     auto* p = (uint8_t*) platform::alloc_aligned((size_t) padded, 2ull << 20);
-    if (p != nullptr) (huge ? platform::advise_hugepages : platform::advise_no_hugepages)(p, padded);
+#if defined(__linux__)
+    // Opt-in THP (BASALT_THP=1): avoids 2-4x load stalls from hugepage compaction on 265K / DDR5-6000.
+    static const bool thp = [] { const char* e = std::getenv("BASALT_THP"); return e && e[0] == '1'; }();
+    const bool use_huge = huge && thp;
+#else
+    const bool use_huge = huge;
+#endif
+    if (p != nullptr) (use_huge ? platform::advise_hugepages : platform::advise_no_hugepages)(p, padded);
     return p;
 }
 

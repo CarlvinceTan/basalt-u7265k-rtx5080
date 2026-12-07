@@ -15,6 +15,7 @@ first, and the RAM floor decide what stays parked; whatever cannot stay is ended
 from __future__ import annotations
 
 import collections
+import os
 import hashlib
 import threading
 import time
@@ -171,6 +172,8 @@ class Router:
             for svc in self.services:
                 if name in svc.served_names():
                     return svc
+        if len(self.services) == 1 and os.environ.get("BASALT_ANY_MODEL") == "1":
+            return self.services[0]
         return None
 
     def shown(self):

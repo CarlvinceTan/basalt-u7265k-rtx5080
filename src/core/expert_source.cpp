@@ -725,6 +725,12 @@ bool FileExpertSource::plan_cache_complement(
         }
         if (arena == nullptr) {
             arena = basalt::platform::alloc_aligned((size_t) bytes, kArenaAlign);
+#if defined(__linux__)
+            if (arena != nullptr) {
+                static const bool thp = [] { const char* e = std::getenv("BASALT_THP"); return e && e[0] == '1'; }();
+                (thp ? basalt::platform::advise_hugepages : basalt::platform::advise_no_hugepages)(arena, (size_t) bytes);
+            }
+#endif
             if (arena == nullptr) {
                 err = "FileExpertSource: pageable resident complement allocation failed";
                 return false;

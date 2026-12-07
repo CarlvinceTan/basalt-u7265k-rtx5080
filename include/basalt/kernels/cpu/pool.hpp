@@ -142,6 +142,11 @@ public:
     /// at the end of a phase, until the claim traffic and the short streams cost more than the tail they remove.
     static constexpr int kTasksPerThread = 12;
     static constexpr int kTasksPerThreadAvx2 = 8;   // the native multi-token path on AVX2
+    /// Hybrid P/E CPU without AVX-512 (Arrow Lake): 32 tasks/thread, each kept within [24 KB, 48 KB] of weights.
+    static constexpr int kTasksPerThreadHybrid = 32;
+    static constexpr size_t kTaskBytesMin = (size_t) 24 << 10, kTaskBytesMax = (size_t) 48 << 10;
+    /// Row tasks a thread in the native multi-token batches: n > 0 fixed count, 0 upstream, -1 CPU rule (BASALT_POOL_TASKS).
+    void set_tasks_per_thread(int n) { tasks_ = n; }
     /// Work for the parked workers between batches (not the host thread): `fn(ctx, worker, workers, stop)` runs once
     /// per worker index and must return soon after `stop` reads true.  Returns at once.  The next batch, `idle_stop`
     /// or the destructor raises `stop`, ends the claims and waits for every claimed job to return, so the work never
@@ -300,6 +305,7 @@ private:
     std::chrono::steady_clock::time_point pend_t0_{};
     std::vector<SplitBufMulti> split_multi_;
     PoolAffinity affinity_ = PoolAffinity::All;
+    int tasks_ = -1;   // set_tasks_per_thread
     CpuTopology topo_;
 };
 
