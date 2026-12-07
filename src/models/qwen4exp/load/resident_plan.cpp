@@ -1,6 +1,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "context.hpp"
+#include <cstdlib>
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -90,7 +91,14 @@ int resident_plan(Context& context) {
     measure_pinned_share();
     // The share of a cache a lent prompt chunk may take: 90% when the copies are DMA from pinned RAM, 85% when host
     // copies are the limit (lending more only streams more through them).
-    auto lend_pct_for_share = [] { return basalt::prefill::Prefill::pinned_share() >= 0.9 ? (int64_t) 90 : (int64_t) 85; };
+    auto lend_pct_for_share = [] {
+        if (const char* e = std::getenv("BASALT_PREFILL_LEND_PCT")) {
+            const int64_t v = std::atoll(e);
+            if (v >= 50 && v <= 98) return v;
+        }
+        const double s = basalt::prefill::Prefill::pinned_share();
+        return s >= 0.95 ? (int64_t) 95 : s >= 0.9 ? (int64_t) 90 : (int64_t) 85;
+    };
     int64_t auto_lend_pct = lend_pct_for_share();
     // The largest chunk --prefill auto may pick: the operator's ceiling (--prefill auto:N) and never past the context,
     // but never below 8192.  A bare `auto` is cut back once the RAM complement is built (below) to what the lend can

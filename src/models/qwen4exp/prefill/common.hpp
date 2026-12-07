@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <string>
 
 namespace basalt::prefill::detail {
@@ -66,7 +67,13 @@ bool fused_ring();
 inline int ring_slots(size_t T) {
     if ((int64_t) T < stream_all_min()) return std::min(g_ring_depth, STAGE + 2 * ahead_slots(T));
     const bool deep = (int64_t) T >= kDeepRingTokens && !fused_ring();
-    return std::min(g_ring_depth, deep ? kPrefillRingDeep : kPrefillRing);
+    int cap = deep ? kPrefillRingDeep : kPrefillRing;
+    static const int env_ring = [] {
+        const char* e = std::getenv("BASALT_PREFILL_RING");
+        return e ? std::atoi(e) : 0;
+    }();
+    if (env_ring > 0) cap = std::max(STAGE + 1, std::min(env_ring, kPrefillRingDeep));
+    return std::min(g_ring_depth, cap);
 }
 // Dequantized-expert ring (FP16 gate/up + down). Two batches deep: the dequantizer makes the next batch on its own
 // stream while the GEMMs of the one before still read theirs, so a slot is never written while it is being read.

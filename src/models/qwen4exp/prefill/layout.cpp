@@ -335,8 +335,13 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.mixed_h = o.take<uint16_t>(T * N, ok); m.bo = o.take<uint16_t>(T * N, ok);
     m.steps_dev = o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
     // the int8 image of a product's activations (prefill/i8_gemm.hpp), as wide as the widest product input
-    m.act_i8 = o.take<uint8_t>(i8::plane_bytes((int64_t) T, D), ok);
-    m.gemm.bind_i8(m.act_i8, i8::plane_bytes((int64_t) T, D));
+    if (!m.g->native_dense || !m.g->hc_bf16) {
+        m.act_i8 = o.take<uint8_t>(i8::plane_bytes((int64_t) T, D), ok);
+        m.gemm.bind_i8(m.act_i8, i8::plane_bytes((int64_t) T, D));
+    } else {
+        m.act_i8 = nullptr;
+        m.gemm.bind_i8(nullptr, 0);
+    }
     if (m.g->native_dense) {   // native GGUF blocks' FP32 products, rounded to BF16 rows
         m.nat = o.take<float>(native_floats(), ok);
         m.gemm.bind_native(m.nat, (int64_t) native_floats());
@@ -509,7 +514,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     f(T * D);
     f(T * HC); f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
     o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
-    o.take<uint8_t>(i8::plane_bytes((int64_t) T, D), ok);
+    if (!g.native_dense || !g.hc_bf16) o.take<uint8_t>(i8::plane_bytes((int64_t) T, D), ok);
     if (g.native_dense) f(native_floats());
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
